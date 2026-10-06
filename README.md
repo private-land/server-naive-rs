@@ -10,7 +10,7 @@ Rust implementation of the [NaiveProxy](https://github.com/klzgrad/naiveproxy) s
 - **ACL routing** — Rule-based outbound routing with geo-data support and private IP blocking
 - **Hot reload** — Automatic user list sync with connection kick on user removal/change
 - **Auto resource tuning** — Derives max connections from `min(cpu_throughput, ram_budget, fd_limit)`
-- **Graceful shutdown** — Connection draining, panel unregister, and signal handling (SIGINT/SIGTERM)
+- **Graceful shutdown** — Connection draining, panel unregister, a final traffic report, and signal handling (SIGINT/SIGTERM); see [Panel client behavior](#panel-client-behavior)
 
 ## Usage
 
@@ -54,6 +54,15 @@ server-naive-agent \
 | `--report_traffics_interval` | `X_PANDA_NAIVE_REPORT_TRAFFICS_INTERVAL` | `100s` | Traffic report interval |
 | `--heartbeat_interval` | `X_PANDA_NAIVE_HEARTBEAT_INTERVAL` | `180s` | Heartbeat interval |
 | `--api_timeout` | `X_PANDA_NAIVE_API_TIMEOUT` | `15s` | Panel API timeout |
+
+## Panel client behavior
+
+`panel-core` and `panel-connect-rpc` are pinned to server-panel-rs commit `1e57dc6` (0.1.22).
+
+- **Traffic reports** — each report is one batch under a random batch ID. A batch the panel does not acknowledge is sent again at each following interval, unchanged and under the same ID (a server-agent that supports batch IDs counts it once), until it is acknowledged; one still unacknowledged after 3 h is dropped and logged. Traffic recorded meanwhile waits for the report after it.
+- **User sync** — a `Users` response may be up to 16 MiB (roughly 700k users). A response with any entry that does not parse is rejected whole, and the node keeps the users it has; at startup it exits.
+- **Registration** — at startup, a `state.json` saved under another node ID is discarded and the node registers anew. While running, a heartbeat checks the registration with `Verify` about every 10 min, and after 3 consecutive failed heartbeats; only `Verify` answering `false` makes the node register again (retried after 1 min, doubling up to 30 min).
+- **Shutdown** — on SIGTERM or SIGINT the agent closes the open connections (waiting up to 5 s), unregisters the node (the panel answering `false` is logged as a failure), then stops the background tasks: up to 31 s for the traffic task's final report and 5 s for each of the other two, so up to 41 s. These are waits, not a bound on exit: unregistering has no overall timeout. Because the node is unregistered first, after a successful unregister the final report fails with "Not registered", and the traffic since the last acknowledged report is lost.
 
 ## Build
 

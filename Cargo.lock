@@ -2548,14 +2548,15 @@ dependencies = [
 
 [[package]]
 name = "panel-connect-rpc"
-version = "0.1.20"
-source = "git+https://github.com/private-land/server-panel-rs?tag=v0.1.20#66c93f72f1c6ccfa7b72bb18df60edf5f64646c6"
+version = "0.1.22"
+source = "git+https://github.com/private-land/server-panel-rs?rev=1e57dc6668bfaefca2e8e92e603f34d4bd86eda6#1e57dc6668bfaefca2e8e92e603f34d4bd86eda6"
 dependencies = [
  "anyhow",
  "async-trait",
  "connect-rust-h3",
  "connectrpc",
  "hostname",
+ "http",
  "panel-core",
  "serde",
  "serde_json",
@@ -2567,13 +2568,14 @@ dependencies = [
 
 [[package]]
 name = "panel-core"
-version = "0.1.20"
-source = "git+https://github.com/private-land/server-panel-rs?tag=v0.1.20#66c93f72f1c6ccfa7b72bb18df60edf5f64646c6"
+version = "0.1.22"
+source = "git+https://github.com/private-land/server-panel-rs?rev=1e57dc6668bfaefca2e8e92e603f34d4bd86eda6#1e57dc6668bfaefca2e8e92e603f34d4bd86eda6"
 dependencies = [
  "anyhow",
  "arc-swap",
  "async-trait",
  "dashmap",
+ "getrandom 0.2.17",
  "hex",
  "scopeguard",
  "sha2",
@@ -3877,8 +3879,8 @@ dependencies = [
 
 [[package]]
 name = "server-agent-proto-rs"
-version = "0.4.2"
-source = "git+https://github.com/private-land/server-agent-proto-rs.git?tag=v0.4.2#e6c65f31c7ef7c75c41c4672b003758f00b674f0"
+version = "0.4.3"
+source = "git+https://github.com/private-land/server-agent-proto-rs.git?rev=498a7b6be81e2b29122ccd6ed51d7b62fdc56ec5#498a7b6be81e2b29122ccd6ed51d7b62fdc56ec5"
 dependencies = [
  "buffa",
  "buffa-types",
@@ -3891,8 +3893,8 @@ dependencies = [
 
 [[package]]
 name = "server-client-rs"
-version = "0.1.19"
-source = "git+https://github.com/private-land/server-client-rs.git?tag=v0.1.19#4372e20d7f25d6ec4fd03afbdcf3480b5eb9f829"
+version = "0.1.20"
+source = "git+https://github.com/private-land/server-client-rs.git?tag=v0.1.20#99a02379754ef5ed8bb193cac488259578dbc0a5"
 dependencies = [
  "reqwest",
  "serde",
