@@ -37,6 +37,7 @@ use crate::business::{
 use crate::core::{hooks, ConnectionManager, Server};
 use dns_cache_rs::DnsCache;
 use panel_connect_rpc::agent_token_from_env;
+use panel_core::BackgroundTasksHandle;
 
 /// Build the panel client, with the node token server-agent authenticates
 /// the node by when one is configured.
@@ -297,58 +298,123 @@ async fn main() -> Result<()> {
     let background_handle = background_tasks.start();
 
     let cancel_token = CancellationToken::new();
-    let cancel_token_clone = cancel_token.clone();
+    let signal_task = spawn_signal_task(cancel_token.clone(), wait_for_signal());
 
-    let api_for_shutdown = Arc::clone(&api_manager);
-    let shutdown_handle = tokio::spawn(async move {
-        #[cfg(unix)]
-        {
-            use tokio::signal::unix::{signal, SignalKind};
-            let mut sigint = signal(SignalKind::interrupt()).expect("Failed to setup SIGINT");
-            let mut sigterm = signal(SignalKind::terminate()).expect("Failed to setup SIGTERM");
-            tokio::select! {
-                _ = sigint.recv() => { log::info!("SIGINT received, shutting down..."); }
-                _ = sigterm.recv() => { log::info!("SIGTERM received, shutting down..."); }
-                _ = cancel_token_clone.cancelled() => {}
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            tokio::select! {
-                _ = tokio::signal::ctrl_c() => { log::info!("Shutdown signal received..."); }
-                _ = cancel_token_clone.cancelled() => {}
-            }
-        }
-        cancel_token_clone.cancel();
-        api_for_shutdown
-    });
-
-    let server_result = tokio::select! {
-        result = async {
-            if use_h3 {
-                quiche_runner::run_h3_server_quiche(server, &server_config).await
-            } else {
-                pingora_runner::run_h2_server_pingora(
-                    server,
-                    &server_config,
-                    cancel_token.clone(),
-                )
+    let server_run = async {
+        if use_h3 {
+            quiche_runner::run_h3_server_quiche(server, &server_config).await
+        } else {
+            pingora_runner::run_h2_server_pingora(server, &server_config, cancel_token.clone())
                 .await
-            }
-        } => result,
-        _ = cancel_token.cancelled() => Ok(()),
+        }
     };
 
-    cancel_token.cancel();
+    run_until_shutdown(
+        server_run,
+        &cancel_token,
+        signal_task,
+        &conn_manager_for_shutdown,
+        background_handle,
+        api_manager.as_ref(),
+    )
+    .await
+}
+
+/// Waits for SIGINT or SIGTERM (Ctrl-C elsewhere), logging which came.
+async fn wait_for_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut sigint = signal(SignalKind::interrupt()).expect("Failed to setup SIGINT");
+        let mut sigterm = signal(SignalKind::terminate()).expect("Failed to setup SIGTERM");
+        tokio::select! {
+            _ = sigint.recv() => { log::info!("SIGINT received, shutting down..."); }
+            _ = sigterm.recv() => { log::info!("SIGTERM received, shutting down..."); }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+        log::info!("Shutdown signal received...");
+    }
+}
+
+/// Spawns the task that cancels `cancel` when `wait_for_signal` ends; it
+/// ends early once `cancel` is cancelled elsewhere.
+///
+/// The task holds a drop guard of `cancel` from its start, so `cancel` is
+/// cancelled however the task ends: a signal, a signal stream that ended,
+/// or a panic, such as failing to set up the signal handlers. The main task
+/// then shuts the agent down instead of waiting for a cancel that would
+/// never come. (In the release build a panic aborts the process instead.)
+fn spawn_signal_task(
+    cancel: CancellationToken,
+    wait_for_signal: impl std::future::Future<Output = ()> + Send + 'static,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let _cancel_on_exit = cancel.clone().drop_guard();
+        tokio::select! {
+            () = wait_for_signal => {}
+            () = cancel.cancelled() => {}
+        }
+    })
+}
+
+/// Runs `server` until it ends or `cancel` is cancelled, then shuts the
+/// agent down (see [`shutdown`]) and returns the server's result.
+async fn run_until_shutdown(
+    server: impl std::future::Future<Output = Result<()>>,
+    cancel: &CancellationToken,
+    signal_task: tokio::task::JoinHandle<()>,
+    connections: &ConnectionManager,
+    background: BackgroundTasksHandle,
+    api: &impl PanelApi,
+) -> Result<()> {
+    let server_result = tokio::select! {
+        result = server => result,
+        _ = cancel.cancelled() => Ok(()),
+    };
+
+    cancel.cancel();
+    if let Err(e) = signal_task.await {
+        log::warn!(error = %e, "Signal task failed");
+    }
 
     log::info!("Server stopped, performing graceful shutdown...");
+    shutdown(connections, background, api).await;
 
-    let cancelled = conn_manager_for_shutdown.cancel_all();
+    log::info!("Shutdown complete");
+    server_result
+}
+
+/// How long shutdown waits for the connections to close.
+const DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Ends the agent once the server has stopped, in this order, so that the
+/// final traffic report goes out while the node is still registered:
+///
+/// 1. cancels every connection and waits up to [`DRAIN_TIMEOUT`] for them
+///    to close;
+/// 2. stops the background tasks, waiting for the traffic task's final
+///    report, which first retries a batch an earlier report left
+///    unacknowledged. panel-core waits up to 31 s for that task and 5 s
+///    for each of the other two; what is unacknowledged then is logged
+///    and lost;
+/// 3. only then unregisters the node, once: after a successful unregister
+///    the panel client forgets the node's registration, and a report fails
+///    with "Not registered". A failed unregister (an error, or the panel
+///    answering `false`) is logged, and shutdown goes on.
+async fn shutdown(
+    connections: &ConnectionManager,
+    background: BackgroundTasksHandle,
+    api: &impl PanelApi,
+) {
+    let cancelled = connections.cancel_all();
     if cancelled > 0 {
         log::info!("Cancelled {cancelled} connections, draining...");
-        let drain_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        let drain_deadline = tokio::time::Instant::now() + DRAIN_TIMEOUT;
         loop {
-            let remaining = conn_manager_for_shutdown.connection_count();
+            let remaining = connections.connection_count();
             if remaining == 0 {
                 log::info!("All connections drained");
                 break;
@@ -361,18 +427,15 @@ async fn main() -> Result<()> {
         }
     }
 
-    if let Ok(api_for_shutdown) = shutdown_handle.await {
-        log::info!("Unregistering node...");
-        if let Err(e) = api_for_shutdown.unregister().await {
-            log::warn!(error = %e, "Failed to unregister node");
-        } else {
-            log::info!("Node unregistered successfully");
-        }
-        background_handle.shutdown().await;
-    }
+    // The final traffic report.
+    background.shutdown().await;
 
-    log::info!("Shutdown complete");
-    server_result
+    log::info!("Unregistering node...");
+    if let Err(e) = api.unregister().await {
+        log::warn!(error = %e, "Failed to unregister node");
+    } else {
+        log::info!("Node unregistered successfully");
+    }
 }
 
 #[cfg(test)]
@@ -646,5 +709,276 @@ mod tests {
             let err = config_error_hint(anyhow!("{message}"));
             assert_eq!(format!("{err:#}"), message);
         }
+    }
+
+    // The shutdown sequence, against a panel that behaves like
+    // panel-connect-rpc after an unregister.
+
+    use panel_core::{NodeConfigEnum, User, UserTraffic};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    #[derive(Debug, PartialEq)]
+    enum PanelCall {
+        /// `accepted`: the node was still registered. `traffic`:
+        /// (user_id, upload, download, request_count) per user.
+        Submit {
+            accepted: bool,
+            traffic: Vec<(i64, u64, u64, u64)>,
+        },
+        Unregister,
+    }
+
+    /// Records the traffic submits and the unregister, in order. Like
+    /// panel-connect-rpc, it refuses traffic once the node is unregistered
+    /// (the client then has no `register_id`: "Not registered"); a failed
+    /// unregister (`unregister_fails`) leaves the node registered.
+    #[derive(Default)]
+    struct MockPanel {
+        unregister_fails: bool,
+        unregistered: AtomicBool,
+        calls: Mutex<Vec<PanelCall>>,
+    }
+
+    #[async_trait::async_trait]
+    impl PanelApi for MockPanel {
+        async fn initialize(&self, _port: u16) -> Result<()> {
+            Ok(())
+        }
+
+        async fn fetch_users(&self) -> Result<Option<Vec<User>>> {
+            Ok(None)
+        }
+
+        async fn submit_traffic(&self, data: Vec<UserTraffic>) -> Result<()> {
+            let accepted = !self.unregistered.load(Ordering::SeqCst);
+            let mut traffic: Vec<_> = data
+                .iter()
+                .map(|t| (t.user_id, t.upload, t.download, t.request_count))
+                .collect();
+            traffic.sort_unstable();
+            self.calls
+                .lock()
+                .unwrap()
+                .push(PanelCall::Submit { accepted, traffic });
+            if accepted {
+                Ok(())
+            } else {
+                Err(anyhow!("Not registered"))
+            }
+        }
+
+        async fn heartbeat(&self) -> Result<()> {
+            Ok(())
+        }
+
+        async fn unregister(&self) -> Result<()> {
+            self.calls.lock().unwrap().push(PanelCall::Unregister);
+            if self.unregister_fails {
+                return Err(anyhow!("Unregister failed: server returned false"));
+            }
+            self.unregistered.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+
+        async fn fetch_config(&self) -> Result<NodeConfigEnum> {
+            Err(anyhow!("not used"))
+        }
+    }
+
+    struct Agent {
+        panel: Arc<MockPanel>,
+        stats: Arc<PanelStatsCollector>,
+        background: BackgroundTasksHandle,
+        connections: ConnectionManager,
+    }
+
+    /// The agent's panel side as `main` builds it, with the periodic tasks
+    /// an hour apart. Each task runs once when it starts; this waits for
+    /// that traffic report (of a request recorded for it) and forgets it,
+    /// so the final report is the only one left to come.
+    async fn agent(panel: MockPanel) -> Agent {
+        let panel = Arc::new(panel);
+        let stats = Arc::new(PanelStatsCollector::new());
+        stats.record_request(1);
+        let hour = Duration::from_secs(3600);
+        let background = BackgroundTasks::new(
+            TaskConfig::new(hour, hour, hour),
+            Arc::clone(&panel),
+            Arc::new(NaiveUserManager::new(|uuid: &str| uuid.to_string())),
+            Arc::clone(&stats),
+        )
+        .start();
+        let first_report = async {
+            while panel.calls.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), first_report)
+            .await
+            .expect("no report at start");
+        assert_eq!(
+            std::mem::take(&mut *panel.calls.lock().unwrap()),
+            [PanelCall::Submit {
+                accepted: true,
+                traffic: vec![(1, 0, 0, 1)],
+            }]
+        );
+        Agent {
+            panel,
+            stats,
+            background,
+            connections: ConnectionManager::new(),
+        }
+    }
+
+    /// Runs the shutdown sequence; returns the panel calls it made and the
+    /// traffic left unreported.
+    async fn shutdown_agent(agent: Agent) -> (Vec<PanelCall>, usize) {
+        shutdown(&agent.connections, agent.background, agent.panel.as_ref()).await;
+        let calls = std::mem::take(&mut *agent.panel.calls.lock().unwrap());
+        (calls, agent.stats.reset_all().len())
+    }
+
+    fn final_report_then_unregister() -> [PanelCall; 2] {
+        [
+            PanelCall::Submit {
+                accepted: true,
+                traffic: vec![(7, 1000, 2000, 1)],
+            },
+            PanelCall::Unregister,
+        ]
+    }
+
+    /// The final report goes out before the node is unregistered (after
+    /// it, the panel client refuses to submit), so the traffic since the
+    /// last report is not lost.
+    #[tokio::test]
+    async fn shutdown_reports_traffic_before_unregistering() {
+        let agent = agent(MockPanel::default()).await;
+        agent.stats.record_request(7);
+        agent.stats.record_upload(7, 1000);
+        agent.stats.record_download(7, 2000);
+        let (calls, left) = shutdown_agent(agent).await;
+        assert_eq!(calls, final_report_then_unregister());
+        assert_eq!(left, 0, "traffic left over");
+    }
+
+    /// The connections are drained first: traffic recorded while a
+    /// connection closes, before the drain ends, is in the final report.
+    #[tokio::test]
+    async fn shutdown_reports_traffic_recorded_during_the_drain() {
+        let agent = agent(MockPanel::default()).await;
+        let peer = "192.0.2.1:40000".parse().unwrap();
+        let (conn_id, cancel) = agent.connections.register(7, peer);
+        let connections = agent.connections.clone();
+        let stats = Arc::clone(&agent.stats);
+        let connection = tokio::spawn(async move {
+            cancel.cancelled().await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            stats.record_request(7);
+            stats.record_upload(7, 1000);
+            stats.record_download(7, 2000);
+            connections.unregister(conn_id);
+        });
+        let (calls, left) = shutdown_agent(agent).await;
+        connection.await.unwrap();
+        assert_eq!(calls, final_report_then_unregister());
+        assert_eq!(left, 0, "traffic left over");
+    }
+
+    /// A failed unregister (an error, or the panel answering `false`) is
+    /// only logged: shutdown still ends, after the final report, and the
+    /// node is unregistered once.
+    #[tokio::test]
+    async fn shutdown_goes_on_when_unregister_fails() {
+        let agent = agent(MockPanel {
+            unregister_fails: true,
+            ..MockPanel::default()
+        })
+        .await;
+        agent.stats.record_request(7);
+        agent.stats.record_upload(7, 1000);
+        agent.stats.record_download(7, 2000);
+        let (calls, left) = tokio::time::timeout(Duration::from_secs(60), shutdown_agent(agent))
+            .await
+            .expect("shutdown did not end");
+        assert_eq!(calls, final_report_then_unregister());
+        assert_eq!(left, 0, "traffic left over");
+    }
+
+    // The wiring between the signal task and the main task: however the
+    // signal task ends, the main task shuts the agent down.
+
+    /// Runs the agent's main wait with `server` and a signal task that runs
+    /// `wait_for_signal`, after recording user 7's traffic. Returns the
+    /// server's result, whether the token was cancelled, and the panel
+    /// calls. Fails the test if the agent has not shut down within 10 s.
+    async fn run_agent(
+        server: impl std::future::Future<Output = Result<()>>,
+        wait_for_signal: impl std::future::Future<Output = ()> + Send + 'static,
+    ) -> (Result<()>, bool, Vec<PanelCall>) {
+        let agent = agent(MockPanel::default()).await;
+        agent.stats.record_request(7);
+        agent.stats.record_upload(7, 1000);
+        agent.stats.record_download(7, 2000);
+        let cancel = CancellationToken::new();
+        let signal_task = spawn_signal_task(cancel.clone(), wait_for_signal);
+        let result = tokio::time::timeout(
+            Duration::from_secs(10),
+            run_until_shutdown(
+                server,
+                &cancel,
+                signal_task,
+                &agent.connections,
+                agent.background,
+                agent.panel.as_ref(),
+            ),
+        )
+        .await
+        .expect("the agent never shut down");
+        let calls = std::mem::take(&mut *agent.panel.calls.lock().unwrap());
+        (result, cancel.is_cancelled(), calls)
+    }
+
+    /// A signal task that panics (as when the signal handlers cannot be set
+    /// up, in a build where panics unwind) still cancels the token, and the
+    /// agent shuts down: final report, then unregister.
+    #[tokio::test]
+    async fn a_signal_task_that_panics_still_shuts_the_agent_down() {
+        let (result, cancelled, calls) = run_agent(std::future::pending(), async {
+            panic!("signal handler setup failed (test)");
+        })
+        .await;
+        assert!(result.is_ok());
+        assert!(cancelled, "the token was not cancelled");
+        assert_eq!(calls, final_report_then_unregister());
+    }
+
+    /// A signal task that ends, on a signal or because its signal stream
+    /// ended, shuts the agent down.
+    #[tokio::test]
+    async fn a_signal_task_that_ends_shuts_the_agent_down() {
+        let (result, cancelled, calls) = run_agent(std::future::pending(), async {}).await;
+        assert!(result.is_ok());
+        assert!(cancelled, "the token was not cancelled");
+        assert_eq!(calls, final_report_then_unregister());
+    }
+
+    /// A server that stops on an error shuts the agent down and stops the
+    /// signal task; its error is returned.
+    #[tokio::test]
+    async fn a_server_that_stops_shuts_the_agent_down() {
+        let (result, cancelled, calls) = run_agent(
+            async { Err(anyhow!("accept loop failed")) },
+            std::future::pending(),
+        )
+        .await;
+        assert_eq!(
+            result.map_err(|e| e.to_string()),
+            Err("accept loop failed".to_string())
+        );
+        assert!(cancelled, "the token was not cancelled");
+        assert_eq!(calls, final_report_then_unregister());
     }
 }
