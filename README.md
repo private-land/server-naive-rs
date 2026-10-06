@@ -55,6 +55,21 @@ server-naive-agent \
 | `--heartbeat_interval` | `X_PANDA_NAIVE_HEARTBEAT_INTERVAL` | `180s` | Heartbeat interval |
 | `--api_timeout` | `X_PANDA_NAIVE_API_TIMEOUT` | `15s` | Panel API timeout |
 
+### Node token
+
+server-agent can require every RPC to carry the node's token (`Authorization: Bearer <token>`). The agent reads it from the environment at startup, before its first RPC; it is not a CLI argument.
+
+| Env | Description |
+|-----|-------------|
+| `X_PANDA_AGENT_TOKEN_FILE` | Path of a file holding the token; trailing newlines are ignored. **Recommended:** the token stays out of the unit file and `systemctl show`; make the file readable only by the service user. |
+| `X_PANDA_AGENT_TOKEN` | The token itself |
+
+- Set one of them, not both: both set fails startup. An empty variable counts as unset.
+- A token file that is named but empty (or holds only newlines), or that cannot be read, fails startup, and so does a token with a newline or another control character: the node never runs without the token it was given.
+- With neither set, the node sends no token. An agent in `compat` mode lets it through (counted as missing); one in `enforce` mode refuses it. A wrong or revoked token is refused in both modes.
+- When the agent refuses the startup `Config` (`unauthenticated` or `permission_denied`), the agent exits with an error that says to check the node token; systemd restarts it under its restart policy.
+- The token never appears in the log, in errors, or in the `Debug` output of the CLI arguments.
+
 ## Panel client behavior
 
 `panel-core` and `panel-connect-rpc` are pinned to server-panel-rs commit `1e57dc6` (0.1.22).

@@ -36,6 +36,56 @@ use crate::business::{
 };
 use crate::core::{hooks, ConnectionManager, Server};
 use dns_cache_rs::DnsCache;
+use panel_connect_rpc::agent_token_from_env;
+
+/// Build the panel client, with the node token server-agent authenticates
+/// the node by when one is configured.
+///
+/// The token comes from `X_PANDA_AGENT_TOKEN`, or from the file
+/// `X_PANDA_AGENT_TOKEN_FILE` names (see [`agent_token_from_env`]); an empty
+/// variable counts as unset. With a token, every RPC carries it, from the
+/// startup `Config` on; without one, none is sent. Both variables set, a
+/// token file that is empty or cannot be read, or a token that is not a
+/// valid header value is an error, so the node never runs without the token
+/// it was given. Neither the log nor the errors contain the token.
+fn build_api_manager(panel_config: PanelConfig) -> Result<ApiManager> {
+    let api_manager = ApiManager::new(panel_config);
+    match agent_token_from_env()? {
+        Some(token) => {
+            let api_manager = api_manager.try_with_agent_token(token)?;
+            log::info!("Node token for server-agent configured");
+            Ok(api_manager)
+        }
+        None => {
+            log::info!(
+                "No node token configured (X_PANDA_AGENT_TOKEN or X_PANDA_AGENT_TOKEN_FILE); an agent that enforces node authentication refuses this node"
+            );
+            Ok(api_manager)
+        }
+    }
+}
+
+/// The startup `Config` error, pointing at the node token when server-agent
+/// refused the node: a Connect `unauthenticated` or `permission_denied`
+/// error, which panel-connect-rpc formats as
+/// "gRPC config request failed: <code>: <message>". Only a whole
+/// `": "`-separated part counts as the code. Any other error is returned as
+/// it is.
+fn config_error_hint(err: anyhow::Error) -> anyhow::Error {
+    let refused = err.chain().any(|cause| {
+        cause
+            .to_string()
+            .split(": ")
+            .any(|part| matches!(part, "unauthenticated" | "permission_denied"))
+    });
+    if refused {
+        err.context(
+            "server-agent refused this node: check its node token (X_PANDA_AGENT_TOKEN or X_PANDA_AGENT_TOKEN_FILE)",
+        )
+    } else {
+        err
+    }
+}
 
 /// Build the outbound router from ACL configuration, falling back to direct
 /// routing if no ACL file is configured.
@@ -123,13 +173,17 @@ async fn main() -> Result<()> {
         version: Some(env!("CARGO_PKG_VERSION").to_string()),
     };
 
-    let api_manager = Arc::new(ApiManager::new(panel_config));
+    // The node token is set here, before the first RPC (`Config` below).
+    let api_manager = Arc::new(build_api_manager(panel_config)?);
 
     // UserManager<String>: UUID strings used directly as auth keys (no hashing)
     let user_manager = Arc::new(NaiveUserManager::new(|uuid: &str| uuid.to_string()));
 
     // Fetch configuration from panel
-    let node_config = api_manager.fetch_config().await?;
+    let node_config = api_manager
+        .fetch_config()
+        .await
+        .map_err(config_error_hint)?;
     let naive_config = config::parse_naive_config(node_config)?;
 
     log::info!(
@@ -319,4 +373,278 @@ async fn main() -> Result<()> {
 
     log::info!("Shutdown complete");
     server_result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+    use std::ffi::OsString;
+    use std::io::Write;
+    use std::path::Path;
+    use std::sync::{Mutex, MutexGuard};
+
+    const TOKEN_ENV: &str = "X_PANDA_AGENT_TOKEN";
+    const TOKEN_FILE_ENV: &str = "X_PANDA_AGENT_TOKEN_FILE";
+
+    /// A token shaped like a real one; tests check it never shows up.
+    const TOKEN: &str = "xpa1.naive.7.1.c2VjcmV0LXNpZ25hdHVyZQ";
+
+    /// Serializes the tests that set the token variables.
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    /// Holds [`ENV_LOCK`] with the token variables set as given, and puts
+    /// back their previous values when dropped.
+    struct TokenEnv {
+        saved: [(&'static str, Option<OsString>); 2],
+        _lock: MutexGuard<'static, ()>,
+    }
+
+    impl TokenEnv {
+        fn set(token: Option<&str>, file: Option<&Path>) -> Self {
+            let lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let saved = [
+                (TOKEN_ENV, std::env::var_os(TOKEN_ENV)),
+                (TOKEN_FILE_ENV, std::env::var_os(TOKEN_FILE_ENV)),
+            ];
+            match token {
+                Some(token) => std::env::set_var(TOKEN_ENV, token),
+                None => std::env::remove_var(TOKEN_ENV),
+            }
+            match file {
+                Some(file) => std::env::set_var(TOKEN_FILE_ENV, file),
+                None => std::env::remove_var(TOKEN_FILE_ENV),
+            }
+            Self { saved, _lock: lock }
+        }
+    }
+
+    impl Drop for TokenEnv {
+        fn drop(&mut self) {
+            for (name, value) in &self.saved {
+                match value {
+                    Some(value) => std::env::set_var(name, value),
+                    None => std::env::remove_var(name),
+                }
+            }
+        }
+    }
+
+    fn panel_config(data_dir: &Path) -> PanelConfig {
+        PanelConfig {
+            server_host: "127.0.0.1".to_string(),
+            server_port: 8082,
+            node_id: 7,
+            node_type: NodeType::Naive,
+            data_dir: data_dir.to_path_buf(),
+            api_timeout: std::time::Duration::from_secs(1),
+            server_name: "localhost".to_string(),
+            ca_cert_path: None,
+            ip_version: crate::business::IpVersion::V4,
+            version: None,
+        }
+    }
+
+    /// A shared buffer the captured log lines are written to.
+    #[derive(Clone, Default)]
+    struct LogBuffer(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for LogBuffer {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Builds the panel client with the token variables as given; returns
+    /// the result and what was logged meanwhile.
+    fn build_with_env(token: Option<&str>, file: Option<&Path>) -> (Result<()>, String) {
+        let data_dir = tempfile::tempdir().unwrap();
+        let logs = LogBuffer::default();
+        let writer = logs.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let result = {
+            let _env = TokenEnv::set(token, file);
+            tracing::subscriber::with_default(subscriber, || {
+                build_api_manager(panel_config(data_dir.path())).map(drop)
+            })
+        };
+        let logs = String::from_utf8_lossy(&logs.0.lock().unwrap()).into_owned();
+        (result, logs)
+    }
+
+    /// Fails `case` when `text` contains the token, naming only `what` was
+    /// checked: the text is never printed, so a leak stays out of the test
+    /// output.
+    #[track_caller]
+    fn assert_no_token(text: &str, case: &str, what: &str) {
+        assert!(
+            !text.contains(TOKEN),
+            "{case}: the token leaked into {what}"
+        );
+    }
+
+    fn token_file(content: &str) -> tempfile::NamedTempFile {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(content.as_bytes()).unwrap();
+        file
+    }
+
+    #[test]
+    fn without_a_token_the_panel_client_sends_none() {
+        let (result, logs) = build_with_env(None, None);
+        result.unwrap();
+        assert!(logs.contains("No node token"), "{logs}");
+    }
+
+    #[test]
+    fn empty_token_variables_count_as_unset() {
+        let (result, logs) = build_with_env(Some(""), Some(Path::new("")));
+        result.unwrap();
+        assert!(logs.contains("No node token"), "{logs}");
+    }
+
+    #[test]
+    fn a_token_from_the_variable_is_used_and_not_logged() {
+        const CASE: &str = "a_token_from_the_variable_is_used_and_not_logged";
+        let (result, logs) = build_with_env(Some(TOKEN), None);
+        assert!(result.is_ok(), "{CASE}: building the panel client failed");
+        assert!(
+            logs.contains("Node token for server-agent configured"),
+            "{CASE}: no \"Node token ... configured\" log line"
+        );
+        assert_no_token(&logs, CASE, "the log");
+    }
+
+    #[test]
+    fn a_token_from_the_file_is_used_and_not_logged() {
+        const CASE: &str = "a_token_from_the_file_is_used_and_not_logged";
+        let file = token_file(&format!("{TOKEN}\n"));
+        let (result, logs) = build_with_env(None, Some(file.path()));
+        assert!(result.is_ok(), "{CASE}: building the panel client failed");
+        assert!(
+            logs.contains("Node token for server-agent configured"),
+            "{CASE}: no \"Node token ... configured\" log line"
+        );
+        assert_no_token(&logs, CASE, "the log");
+    }
+
+    /// The token reaches the panel client: only its check rejects a token
+    /// with a control character (reading the variable accepts any text).
+    /// Neither the error nor the log contains the token.
+    #[test]
+    fn a_token_the_panel_client_cannot_send_fails_startup() {
+        const CASE: &str = "a_token_the_panel_client_cannot_send_fails_startup";
+        let token = format!("{TOKEN}\tmore");
+        let (result, logs) = build_with_env(Some(&token), None);
+        let Err(err) = result else {
+            panic!("{CASE}: startup did not fail");
+        };
+        let err = format!("{err:#}");
+        assert!(
+            err.contains("control character"),
+            "{CASE}: the error does not name the control character"
+        );
+        assert_no_token(&err, CASE, "the error");
+        assert_no_token(&logs, CASE, "the log");
+    }
+
+    #[test]
+    fn both_token_variables_set_fail_startup() {
+        const CASE: &str = "both_token_variables_set_fail_startup";
+        let file = token_file(TOKEN);
+        let (result, logs) = build_with_env(Some(TOKEN), Some(file.path()));
+        let Err(err) = result else {
+            panic!("{CASE}: startup did not fail");
+        };
+        let err = format!("{err:#}");
+        assert!(
+            err.contains(TOKEN_ENV) && err.contains(TOKEN_FILE_ENV),
+            "{CASE}: the error does not name both variables"
+        );
+        assert_no_token(&err, CASE, "the error");
+        assert_no_token(&logs, CASE, "the log");
+    }
+
+    #[test]
+    fn an_empty_token_file_fails_startup() {
+        let file = token_file("\n");
+        let (result, _) = build_with_env(None, Some(file.path()));
+        let err = format!("{:#}", result.unwrap_err());
+        assert!(err.contains("empty"), "{err}");
+    }
+
+    #[test]
+    fn a_missing_token_file_fails_startup() {
+        let dir = tempfile::tempdir().unwrap();
+        let (result, _) = build_with_env(None, Some(&dir.path().join("missing")));
+        let err = format!("{:#}", result.unwrap_err());
+        assert!(err.contains(TOKEN_FILE_ENV), "{err}");
+    }
+
+    /// The CLI arguments hold no token, so their `Debug` cannot show it.
+    #[test]
+    fn cli_debug_output_does_not_contain_the_token() {
+        const CASE: &str = "cli_debug_output_does_not_contain_the_token";
+        let _env = TokenEnv::set(Some(TOKEN), None);
+        let cli = config::CliArgs::try_parse_from(["server-naive-agent", "--node", "7"])
+            .unwrap_or_else(|_| panic!("{CASE}: parsing the CLI failed"));
+        let debug = format!("{cli:?} {cli:#?}");
+        assert_no_token(&debug, CASE, "the Debug output of the CLI arguments");
+    }
+
+    #[test]
+    fn config_rejected_as_unauthenticated_points_at_the_token() {
+        let err = config_error_hint(anyhow!(
+            "gRPC config request failed: unauthenticated: missing node token"
+        ));
+        let text = format!("{err:#}");
+        assert!(
+            text.contains(TOKEN_ENV) && text.contains(TOKEN_FILE_ENV),
+            "{text}"
+        );
+        assert!(
+            text.contains("unauthenticated: missing node token"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn config_rejected_as_permission_denied_points_at_the_token() {
+        let err = config_error_hint(anyhow!("gRPC config request failed: permission_denied"));
+        let text = format!("{err:#}");
+        assert!(text.contains(TOKEN_FILE_ENV), "{text}");
+    }
+
+    #[test]
+    fn a_rejection_deeper_in_the_error_chain_points_at_the_token() {
+        let err = config_error_hint(
+            anyhow!("gRPC config request failed: unauthenticated").context("startup"),
+        );
+        assert!(format!("{err:#}").contains(TOKEN_ENV), "{err:#}");
+    }
+
+    #[test]
+    fn other_config_errors_are_unchanged() {
+        for message in [
+            "gRPC config request failed: unavailable: agent is restarting",
+            "gRPC config request failed: not_found",
+            "Server returned failure for config request",
+            "Failed to build H3 transport to 127.0.0.1:8082: Permission denied (os error 13)",
+            // The code names only count as the Connect code, not in a message.
+            "gRPC config request failed: internal: unauthenticated upstream",
+            "gRPC config request failed: unknown: permission_denied_by_proxy",
+        ] {
+            let err = config_error_hint(anyhow!("{message}"));
+            assert_eq!(format!("{err:#}"), message);
+        }
+    }
 }
