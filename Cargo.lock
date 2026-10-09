@@ -3907,7 +3907,7 @@ dependencies = [
 
 [[package]]
 name = "server-naive-rs"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "acl-engine-rs",
  "anyhow",
