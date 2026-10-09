@@ -112,7 +112,7 @@ v2-open repositories.
 [Cargo's patch documentation](https://doc.rust-lang.org/cargo/reference/overriding-dependencies.html#the-patch-section)
 
 CI and Release enable Cargo's Git CLI fetching and rewrite `https://github.com/`
-to carry the `GIT_TOKEN` secret, which must be able to read the six repositories
+to carry the `GH_PAT` secret, which must be able to read the six repositories
 in the table (Contents: read-only). Locally, configure Git credentials for
 v2-open and set `CARGO_NET_GIT_FETCH_WITH_CLI=true`.
 
