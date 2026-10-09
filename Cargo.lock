@@ -698,7 +698,7 @@ dependencies = [
 [[package]]
 name = "connect-rust-h3"
 version = "0.2.1"
-source = "git+https://github.com/private-land/connect-rust-h3?tag=v0.2.1#53a70152a53e8d5694e15a3471ba3151ebc39076"
+source = "git+https://github.com/private-land/connect-rust-h3?rev=3a626d669f4d03faabfd216a83897e167dd1ea0c#3a626d669f4d03faabfd216a83897e167dd1ea0c"
 dependencies = [
  "bytes",
  "futures",
@@ -2549,7 +2549,7 @@ dependencies = [
 [[package]]
 name = "panel-connect-rpc"
 version = "0.1.22"
-source = "git+https://github.com/private-land/server-panel-rs?rev=1e57dc6668bfaefca2e8e92e603f34d4bd86eda6#1e57dc6668bfaefca2e8e92e603f34d4bd86eda6"
+source = "git+https://github.com/private-land/server-panel-rs?rev=2377d82c2bb70c97f7f19cc16f50fb03444e9032#2377d82c2bb70c97f7f19cc16f50fb03444e9032"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2569,7 +2569,7 @@ dependencies = [
 [[package]]
 name = "panel-core"
 version = "0.1.22"
-source = "git+https://github.com/private-land/server-panel-rs?rev=1e57dc6668bfaefca2e8e92e603f34d4bd86eda6#1e57dc6668bfaefca2e8e92e603f34d4bd86eda6"
+source = "git+https://github.com/private-land/server-panel-rs?rev=2377d82c2bb70c97f7f19cc16f50fb03444e9032#2377d82c2bb70c97f7f19cc16f50fb03444e9032"
 dependencies = [
  "anyhow",
  "arc-swap",

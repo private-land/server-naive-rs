@@ -72,7 +72,7 @@ server-agent can require every RPC to carry the node's token (`Authorization: Be
 
 ## Panel client behavior
 
-`panel-core` and `panel-connect-rpc` are pinned to server-panel-rs commit `1e57dc6` (0.1.22).
+`panel-core` and `panel-connect-rpc` are pinned to server-panel-rs commit `2377d82` (0.1.22); through it, connect-rust-h3 comes in at rev `3a626d6` (v0.2.1 plus the not-yet-released STOP_SENDING fix): when server-agent refuses a request early (for example a wrong node token), the node keeps the complete response the agent writes (RFC 9114 §4.1) and sees its code instead of `Remote reset`.
 
 - **Traffic reports** — each report is one batch under a random batch ID. A batch the panel does not acknowledge is sent again at each following interval, unchanged and under the same ID (a server-agent that supports batch IDs counts it once), until it is acknowledged; one still unacknowledged after 3 h is dropped and logged. Traffic recorded meanwhile waits for the report after it.
 - **User sync** — a `Users` response may be up to 16 MiB (roughly 700k users). A response with any entry that does not parse is rejected whole, and the node keeps the users it has; at startup it exits.
