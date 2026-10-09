@@ -89,6 +89,38 @@ Release binary is at `target/release/server-naive-agent`.
 
 > Panel integration uses Connect-RPC over QUIC/H3 (`panel-connect-rpc`).
 
+### Private dependencies
+
+The direct and transitive private Git dependencies resolve to these v2-open
+repositories. Crate and repository names are the same as in the original
+organization.
+
+| Crate | Repository | Tag or commit |
+| --- | --- | --- |
+| acl-engine-rs | v2-open/acl-engine-rs | v0.4.6 |
+| dns-cache-rs | v2-open/dns-cache-rs | v0.2.1 |
+| panel-core, panel-connect-rpc | v2-open/server-panel-rs | `2377d82` (0.1.22) |
+| connect-rust-h3 | v2-open/connect-rust-h3 | `3a626d6` (0.2.1) |
+| server-agent-proto-rs | v2-open/server-agent-proto-rs | `498a7b6` (0.4.3) |
+| server-client-rs | v2-open/server-client-rs | v0.1.20 |
+
+`Cargo.lock` records exact commits. The panel manifest still names three
+`private-land` Git URLs, so root `Cargo.toml` uses `[patch]` to override those
+sources with the same commits from v2-open. The old URLs are matching keys, not
+the final source locations. Normal and test-only dependencies use the same
+v2-open repositories.
+[Cargo's patch documentation](https://doc.rust-lang.org/cargo/reference/overriding-dependencies.html#the-patch-section)
+
+CI and Release enable Cargo's Git CLI fetching and rewrite `https://github.com/`
+to carry the `GIT_TOKEN` secret, which must be able to read the six repositories
+in the table (Contents: read-only). Locally, configure Git credentials for
+v2-open and set `CARGO_NET_GIT_FETCH_WITH_CLI=true`.
+
+When upgrading a dependency, update its direct dependency or patch entry and
+regenerate `Cargo.lock` with Cargo. Review the resulting Git commit IDs and
+ensure every Git source in the resolved graph points to v2-open. Updating only
+the direct panel URL leaves its private transitive dependencies behind.
+
 ### macOS build prerequisites
 
 The `tokio-quiche` / `quiche` deps pull in vendored BoringSSL via `boring-sys`, which needs `cmake`:

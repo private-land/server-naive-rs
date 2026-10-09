@@ -5,7 +5,7 @@ version = 4
 [[package]]
 name = "acl-engine-rs"
 version = "0.4.6"
-source = "git+https://github.com/private-land/acl-engine-rs.git?tag=v0.4.6#88a71e6243638b02761ff8bc76f91ab659f68b9a"
+source = "git+https://github.com/v2-open/acl-engine-rs.git?tag=v0.4.6#88a71e6243638b02761ff8bc76f91ab659f68b9a"
 dependencies = [
  "async-trait",
  "base64",
@@ -698,7 +698,7 @@ dependencies = [
 [[package]]
 name = "connect-rust-h3"
 version = "0.2.1"
-source = "git+https://github.com/private-land/connect-rust-h3?rev=3a626d669f4d03faabfd216a83897e167dd1ea0c#3a626d669f4d03faabfd216a83897e167dd1ea0c"
+source = "git+https://github.com/v2-open/connect-rust-h3?rev=3a626d669f4d03faabfd216a83897e167dd1ea0c#3a626d669f4d03faabfd216a83897e167dd1ea0c"
 dependencies = [
  "bytes",
  "futures",
@@ -1146,7 +1146,7 @@ dependencies = [
 [[package]]
 name = "dns-cache-rs"
 version = "0.2.1"
-source = "git+https://github.com/private-land/dns-cache-rs.git?tag=v0.2.1#82a97d0f07a4e13fda002c865a6f6a439ca6bca0"
+source = "git+https://github.com/v2-open/dns-cache-rs.git?tag=v0.2.1#82a97d0f07a4e13fda002c865a6f6a439ca6bca0"
 dependencies = [
  "async-trait",
  "moka",
@@ -2549,7 +2549,7 @@ dependencies = [
 [[package]]
 name = "panel-connect-rpc"
 version = "0.1.22"
-source = "git+https://github.com/private-land/server-panel-rs?rev=2377d82c2bb70c97f7f19cc16f50fb03444e9032#2377d82c2bb70c97f7f19cc16f50fb03444e9032"
+source = "git+https://github.com/v2-open/server-panel-rs?rev=2377d82c2bb70c97f7f19cc16f50fb03444e9032#2377d82c2bb70c97f7f19cc16f50fb03444e9032"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2569,7 +2569,7 @@ dependencies = [
 [[package]]
 name = "panel-core"
 version = "0.1.22"
-source = "git+https://github.com/private-land/server-panel-rs?rev=2377d82c2bb70c97f7f19cc16f50fb03444e9032#2377d82c2bb70c97f7f19cc16f50fb03444e9032"
+source = "git+https://github.com/v2-open/server-panel-rs?rev=2377d82c2bb70c97f7f19cc16f50fb03444e9032#2377d82c2bb70c97f7f19cc16f50fb03444e9032"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -3880,7 +3880,7 @@ dependencies = [
 [[package]]
 name = "server-agent-proto-rs"
 version = "0.4.3"
-source = "git+https://github.com/private-land/server-agent-proto-rs.git?rev=498a7b6be81e2b29122ccd6ed51d7b62fdc56ec5#498a7b6be81e2b29122ccd6ed51d7b62fdc56ec5"
+source = "git+https://github.com/v2-open/server-agent-proto-rs.git?rev=498a7b6be81e2b29122ccd6ed51d7b62fdc56ec5#498a7b6be81e2b29122ccd6ed51d7b62fdc56ec5"
 dependencies = [
  "buffa",
  "buffa-types",
@@ -3894,7 +3894,7 @@ dependencies = [
 [[package]]
 name = "server-client-rs"
 version = "0.1.20"
-source = "git+https://github.com/private-land/server-client-rs.git?tag=v0.1.20#99a02379754ef5ed8bb193cac488259578dbc0a5"
+source = "git+https://github.com/v2-open/server-client-rs.git?tag=v0.1.20#99a02379754ef5ed8bb193cac488259578dbc0a5"
 dependencies = [
  "reqwest",
  "serde",
