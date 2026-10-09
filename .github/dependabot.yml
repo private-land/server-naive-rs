@@ -1,19 +1,19 @@
 version: 2
 registries:
-  xflash-panda-git:
+  v2-open-git:
     type: git
     url: https://github.com
     username: x-access-token
-    password: ${{ secrets.XFLASH_PANDA_REPO_TOKEN }}
+    password: ${{ secrets.GH_PAT }}
 
 updates:
   - package-ecosystem: cargo
     directory: /
     registries:
-      - xflash-panda-git
+      - v2-open-git
     schedule:
       interval: weekly
-    target-branch: dev/agent-master
+    target-branch: agent-master
     open-pull-requests-limit: 5
     labels:
       - dependencies
@@ -24,7 +24,7 @@ updates:
     directory: /
     schedule:
       interval: weekly
-    target-branch: dev/agent-master
+    target-branch: agent-master
     open-pull-requests-limit: 5
     labels:
       - ci
