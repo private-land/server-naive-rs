@@ -98,9 +98,23 @@ pub struct CliArgs {
     #[arg(long, env = "X_PANDA_NAIVE_API_TIMEOUT", default_value = "15s", value_parser = parse_duration)]
     pub api_timeout: Duration,
 
-    /// Log mode: debug, info, warn, error
-    #[arg(long, env = "X_PANDA_NAIVE_LOG_MODE", default_value = "info")]
+    /// Log mode: trace, debug, info, warn, error. `info`, `debug` and
+    /// `trace` also log every user tunnel (connection logs).
+    #[arg(long, env = "X_PANDA_NAIVE_LOG_MODE", default_value = "error")]
     pub log_mode: String,
+
+    /// Suppress repeated UoT targets within this window; 0s logs each target change.
+    #[arg(long, env = "X_PANDA_NAIVE_UDP_LOG_WINDOW", default_value = "30s", value_parser = parse_duration)]
+    pub udp_log_window: Duration,
+
+    /// Maximum recently logged UoT targets per tunnel (1..=256).
+    #[arg(
+        long,
+        env = "X_PANDA_NAIVE_UDP_LOG_CAPACITY",
+        default_value_t = 16,
+        value_parser = clap::value_parser!(u16).range(1..=256)
+    )]
+    pub udp_log_capacity: u16,
 
     /// Data directory for state persistence
     #[arg(long, env = "X_PANDA_NAIVE_DATA_DIR", default_value = DEFAULT_DATA_DIR)]
@@ -480,6 +494,8 @@ mod tests {
             heartbeat_interval: Duration::from_secs(180),
             api_timeout: Duration::from_secs(15),
             log_mode: "info".to_string(),
+            udp_log_window: Duration::from_secs(30),
+            udp_log_capacity: 16,
             data_dir: PathBuf::from(DEFAULT_DATA_DIR),
             acl_conf_file: None,
             conn_idle_timeout: Duration::from_secs(300),
@@ -518,6 +534,8 @@ mod tests {
             heartbeat_interval: Duration::from_secs(180),
             api_timeout: Duration::from_secs(15),
             log_mode: "info".to_string(),
+            udp_log_window: Duration::from_secs(30),
+            udp_log_capacity: 16,
             data_dir: PathBuf::from(DEFAULT_DATA_DIR),
             acl_conf_file: None,
             block_private_ip: true,
@@ -788,6 +806,57 @@ mod tests {
                 "log_mode '{}' should be valid",
                 mode
             );
+        }
+    }
+
+    // Parsing reads the X_PANDA_NAIVE_* environment. Tests share one process
+    // environment, so they never set it: a default is asserted only while
+    // its variable is unset, and every other case passes its flags itself.
+
+    #[test]
+    fn log_mode_defaults_to_error() {
+        if std::env::var_os("X_PANDA_NAIVE_LOG_MODE").is_some() {
+            println!("skipped: X_PANDA_NAIVE_LOG_MODE is set");
+            return;
+        }
+        let cli = CliArgs::try_parse_from(["agent", "--node", "1"]).unwrap();
+        assert_eq!(cli.log_mode, "error");
+    }
+
+    #[test]
+    fn udp_log_policy_cli_defaults_and_bounds() {
+        let set: Vec<_> = [
+            "X_PANDA_NAIVE_UDP_LOG_WINDOW",
+            "X_PANDA_NAIVE_UDP_LOG_CAPACITY",
+        ]
+        .into_iter()
+        .filter(|name| std::env::var_os(name).is_some())
+        .collect();
+        if set.is_empty() {
+            let defaults = CliArgs::try_parse_from(["agent", "--node", "1"]).unwrap();
+            assert_eq!(defaults.udp_log_window, Duration::from_secs(30));
+            assert_eq!(defaults.udp_log_capacity, 16);
+        } else {
+            println!("skipped the default case: {set:?} set");
+        }
+        let parse = |window: &str, capacity: &str| {
+            CliArgs::try_parse_from([
+                "agent",
+                "--node",
+                "1",
+                "--udp_log_window",
+                window,
+                "--udp_log_capacity",
+                capacity,
+            ])
+        };
+        let cli = parse("0s", "2").unwrap();
+        assert!(cli.udp_log_window.is_zero());
+        assert_eq!(cli.udp_log_capacity, 2);
+        let cli = parse("30s", "256").unwrap();
+        assert_eq!(cli.udp_log_capacity, 256);
+        for invalid in ["0", "257"] {
+            assert!(parse("30s", invalid).is_err(), "capacity {invalid}");
         }
     }
 }

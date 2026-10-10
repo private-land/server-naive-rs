@@ -34,7 +34,9 @@ server-naive-agent \
 | `--ca_file` | `X_PANDA_NAIVE_CA_FILE` | — | CA certificate path (None = system trust store) |
 | `--cert_file` | `X_PANDA_NAIVE_CERT_FILE` | `/root/.cert/server.crt` | TLS certificate path |
 | `--key_file` | `X_PANDA_NAIVE_KEY_FILE` | `/root/.cert/server.key` | TLS private key path |
-| `--log_mode` | `X_PANDA_NAIVE_LOG_MODE` | `info` | Log level: `trace` / `debug` / `info` / `warn` / `error` |
+| `--log_mode` | `X_PANDA_NAIVE_LOG_MODE` | `error` | Log level: `trace` / `debug` / `info` / `warn` / `error`. `info` and above also log every user tunnel (connection logs) |
+| `--udp_log_window` | `X_PANDA_NAIVE_UDP_LOG_WINDOW` | `30s` | UoT connection logs: suppress a repeated target within this window; `0s` logs each target change |
+| `--udp_log_capacity` | `X_PANDA_NAIVE_UDP_LOG_CAPACITY` | `16` | UoT connection logs: recently logged targets kept per tunnel (`1`–`256`) |
 | `--data_dir` | `X_PANDA_NAIVE_DATA_DIR` | `/var/lib/naive-agent-node` | State persistence directory |
 | `--acl_conf_file` | `X_PANDA_NAIVE_ACL_CONF_FILE` | — | ACL config file (.yaml) |
 | `--block_private_ip` | `X_PANDA_NAIVE_BLOCK_PRIVATE_IP` | `true` | Block private/loopback IP destinations (SSRF protection) |
