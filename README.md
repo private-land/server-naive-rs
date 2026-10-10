@@ -8,7 +8,7 @@ Rust implementation of the [NaiveProxy](https://github.com/klzgrad/naiveproxy) s
 - **HTTP/3 / QUIC** — Experimental H3 transport mode (panel-configured)
 - **Connect-RPC panel integration** — Fetches node config, syncs users, reports traffic, and sends heartbeat via gRPC/QUIC
 - **ACL routing** — Rule-based outbound routing with geo-data support and private IP blocking, for CONNECT targets and for each UDP-over-TCP target; see [UDP-over-TCP](#udp-over-tcp)
-- **Hot reload** — Automatic user list sync with connection kick on user removal/change; a tunnel still being set up when its user is removed or changed is ended too (it authenticates again once registered)
+- **Hot reload** — Automatic user list sync with connection kick on user removal/change; a tunnel still being set up when its user is removed or changed is ended too (it authenticates again once registered). Over HTTP/2, a tunnel that ends (kicked, idle, or its target gone) ends its stream at once without waiting for the client to finish its request; a client that is not reading gets 5 s to take the rest of the response before the stream is reset
 - **Connection logs** — At `info`, one line for each user tunnel that connected and for each UDP-over-TCP target (deduplicated per tunnel), with the user, client address and actual target; asynchronous and bounded, so a connection never waits for log output; see [Connection logs](#connection-logs)
 - **Auto resource tuning** — Derives max connections from `min(cpu_throughput, ram_budget, fd_limit)`
 - **Graceful shutdown** — Connection draining, panel unregister, a final traffic report, and signal handling (SIGINT/SIGTERM); see [Panel client behavior](#panel-client-behavior)
