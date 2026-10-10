@@ -14,8 +14,18 @@ pub fn is_private_ipv4(ip: &Ipv4Addr) -> bool {
         || ip.is_multicast()
 }
 
+/// An IPv4-mapped address (`::ffff:a.b.c.d`) is judged as the IPv4 address
+/// it reaches; `::` reaches the host itself. Multicast is refused as for
+/// IPv4 (UDP-over-TCP could otherwise reach every host of a group).
 pub fn is_private_ipv6(ip: &Ipv6Addr) -> bool {
-    ip.is_loopback() || is_ipv6_ula(ip) || is_ipv6_link_local(ip)
+    if let Some(ipv4) = ip.to_ipv4_mapped() {
+        return is_private_ipv4(&ipv4);
+    }
+    ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || is_ipv6_ula(ip)
+        || is_ipv6_link_local(ip)
 }
 
 fn is_ipv6_ula(ip: &Ipv6Addr) -> bool {
@@ -44,5 +54,23 @@ mod tests {
         assert!(is_private_ipv6(&"fc00::1".parse().unwrap()));
         assert!(is_private_ipv6(&"fe80::1".parse().unwrap()));
         assert!(!is_private_ipv6(&"2001:4860:4860::8888".parse().unwrap()));
+    }
+
+    /// Linux sends to `::ffff:a.b.c.d` as to `a.b.c.d`, and to `::` as to
+    /// the host itself, so neither may pass for a public IPv6 address; nor
+    /// may multicast, refused for IPv4 too.
+    #[test]
+    fn test_private_ipv6_covers_ipv4_mapped_and_unspecified() {
+        for private in [
+            "::ffff:127.0.0.1",
+            "::ffff:10.0.0.1",
+            "::ffff:169.254.169.254",
+            "::",
+            "ff02::1",
+            "ff05::2",
+        ] {
+            assert!(is_private_ipv6(&private.parse().unwrap()), "{private}");
+        }
+        assert!(!is_private_ipv6(&"::ffff:8.8.8.8".parse().unwrap()));
     }
 }

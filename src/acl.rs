@@ -574,8 +574,10 @@ impl AclEngine {
         port: u16,
         protocol: Protocol,
     ) -> Option<Arc<OutboundHandler>> {
+        // An IPv4-mapped IPv6 address reaches the IPv4 address it carries,
+        // so IPv4 rules judge it.
         let host_info = if let Ok(ip) = host.parse::<std::net::IpAddr>() {
-            HostInfo::from_ip(ip)
+            HostInfo::from_ip(ip.to_canonical())
         } else {
             HostInfo::from_name(host)
         };
@@ -626,6 +628,20 @@ impl AclRouter {
 #[async_trait]
 impl crate::core::hooks::OutboundRouter for AclRouter {
     async fn route(&self, addr: &crate::core::Address) -> crate::core::hooks::OutboundType {
+        self.route_with_protocol(addr, Protocol::TCP).await
+    }
+
+    async fn route_udp(&self, addr: &crate::core::Address) -> crate::core::hooks::OutboundType {
+        self.route_with_protocol(addr, Protocol::UDP).await
+    }
+}
+
+impl AclRouter {
+    async fn route_with_protocol(
+        &self,
+        addr: &crate::core::Address,
+        protocol: Protocol,
+    ) -> crate::core::hooks::OutboundType {
         let mut resolved: Option<Arc<[std::net::IpAddr]>> = None;
 
         if self.block_private_ip {
@@ -638,19 +654,18 @@ impl crate::core::hooks::OutboundRouter for AclRouter {
             resolved = ips;
         }
 
-        self.route_addr_with_resolved(addr, resolved)
+        self.route_addr_with_resolved(addr, resolved, protocol)
     }
-}
 
-impl AclRouter {
     fn route_addr_with_resolved(
         &self,
         addr: &crate::core::Address,
         resolved: Option<Arc<[std::net::IpAddr]>>,
+        protocol: Protocol,
     ) -> crate::core::hooks::OutboundType {
         let host = addr.host();
         let port = addr.port();
-        match self.engine.match_host(&host, port, Protocol::TCP) {
+        match self.engine.match_host(&host, port, protocol) {
             Some(handler) => match &*handler {
                 // A `direct` handler with custom dialing options is dialed
                 // through the handler so its bind/mode/TCP options apply; a plain
@@ -1097,5 +1112,113 @@ acl:
             matches!(result, OutboundType::Proxy(_)),
             "proxy-destined domain must not be rejected by the direct guard, got {result:?}"
         );
+    }
+
+    /// UoT datagrams are routed as UDP: a UDP rule applies to them and not
+    /// to a TCP CONNECT of the same target, and private blocking holds.
+    #[tokio::test]
+    async fn route_udp_matches_udp_rules() {
+        let config = AclConfig {
+            outbounds: Vec::new(),
+            acl: AclRules {
+                inline: vec![
+                    "reject(all, udp/443)".to_string(),
+                    "direct(all)".to_string(),
+                ],
+            },
+        };
+        let engine = AclEngine::new(config, None, false).await.expect("engine");
+        let router = AclRouter::with_cache(engine, true, dns_cache_rs::DnsCache::new());
+
+        let quic = Address::IPv4([8, 8, 8, 8], 443);
+        let result = router.route_udp(&quic).await;
+        assert!(
+            matches!(result, OutboundType::Reject),
+            "UDP/443: {result:?}"
+        );
+        let result = router.route(&quic).await;
+        assert!(
+            matches!(result, OutboundType::Direct { .. }),
+            "TCP/443: {result:?}"
+        );
+        let dns = Address::IPv4([8, 8, 8, 8], 53);
+        let result = router.route_udp(&dns).await;
+        assert!(
+            matches!(result, OutboundType::Direct { .. }),
+            "UDP/53: {result:?}"
+        );
+        let private = Address::IPv4([127, 0, 0, 1], 53);
+        let result = router.route_udp(&private).await;
+        assert!(
+            matches!(result, OutboundType::Reject),
+            "private: {result:?}"
+        );
+    }
+
+    /// An IPv4-mapped IPv6 target reaches the IPv4 address it carries (UoT
+    /// sends it as IPv4; Linux connects TCP to it), so IPv4 rules apply to
+    /// it, whether it comes as an IPv6 address or as text.
+    #[tokio::test]
+    async fn ipv4_mapped_target_matches_ipv4_rules() {
+        let config = AclConfig {
+            outbounds: Vec::new(),
+            acl: AclRules {
+                inline: vec![
+                    "reject(203.0.113.0/24)".to_string(),
+                    "direct(all)".to_string(),
+                ],
+            },
+        };
+        let engine = AclEngine::new(config, None, false).await.expect("engine");
+        let router = AclRouter::with_cache(engine, false, dns_cache_rs::DnsCache::new());
+        let mapped: std::net::Ipv6Addr = "::ffff:203.0.113.5".parse().unwrap();
+        for target in [
+            Address::IPv4([203, 0, 113, 5], 53),
+            Address::IPv6(mapped.octets(), 53),
+            Address::Domain("::ffff:203.0.113.5".to_string(), 53),
+        ] {
+            let result = router.route_udp(&target).await;
+            assert!(
+                matches!(result, OutboundType::Reject),
+                "UDP {target}: {result:?}"
+            );
+            let result = router.route(&target).await;
+            assert!(
+                matches!(result, OutboundType::Reject),
+                "TCP {target}: {result:?}"
+            );
+        }
+        let other: std::net::Ipv6Addr = "2001:db8::5".parse().unwrap();
+        let result = router.route_udp(&Address::IPv6(other.octets(), 53)).await;
+        assert!(matches!(result, OutboundType::Direct { .. }), "{result:?}");
+    }
+
+    /// The README's rule for refusing all UDP: every UDP port, no TCP one.
+    #[tokio::test]
+    async fn route_udp_all_ports_rule_refuses_only_udp() {
+        let config = AclConfig {
+            outbounds: Vec::new(),
+            acl: AclRules {
+                inline: vec![
+                    "reject(all, udp/0-65535)".to_string(),
+                    "direct(all)".to_string(),
+                ],
+            },
+        };
+        let engine = AclEngine::new(config, None, false).await.expect("engine");
+        let router = AclRouter::with_cache(engine, false, dns_cache_rs::DnsCache::new());
+        for port in [0, 53, 443, 65535] {
+            let target = Address::Domain("example.com".to_string(), port);
+            let result = router.route_udp(&target).await;
+            assert!(
+                matches!(result, OutboundType::Reject),
+                "UDP/{port}: {result:?}"
+            );
+            let result = router.route(&target).await;
+            assert!(
+                matches!(result, OutboundType::Direct { .. }),
+                "TCP/{port}: {result:?}"
+            );
+        }
     }
 }

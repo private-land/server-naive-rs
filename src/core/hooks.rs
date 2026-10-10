@@ -27,6 +27,13 @@ pub trait StatsCollector: Send + Sync {
 #[async_trait]
 pub trait OutboundRouter: Send + Sync {
     async fn route(&self, addr: &Address) -> OutboundType;
+
+    /// Route the target of a UDP datagram (UDP-over-TCP). Defaults to
+    /// [`route`](Self::route); a router with protocol-specific rules, such as
+    /// `reject(all, udp/443)`, overrides it.
+    async fn route_udp(&self, addr: &Address) -> OutboundType {
+        self.route(addr).await
+    }
 }
 
 #[derive(Clone)]
@@ -180,6 +187,25 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    /// An IPv4-mapped IPv6 literal reaches the IPv4 address it carries, and
+    /// `::` the host itself: both are private.
+    #[tokio::test]
+    async fn test_direct_router_blocks_ipv4_mapped_and_unspecified() {
+        let router = DirectRouter::with_cache(true, DnsCache::new());
+        for ip in ["::ffff:127.0.0.1", "::"] {
+            let ip: std::net::Ipv6Addr = ip.parse().unwrap();
+            let addr = Address::IPv6(ip.octets(), 80);
+            assert!(
+                matches!(router.route(&addr).await, OutboundType::Reject),
+                "{ip}"
+            );
+            assert!(
+                matches!(router.route_udp(&addr).await, OutboundType::Reject),
+                "{ip}"
+            );
+        }
     }
 
     /// Fail-closed SSRF guard: an unresolvable domain must be rejected under
