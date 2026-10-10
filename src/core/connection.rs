@@ -27,9 +27,12 @@ struct ActiveConnection {
     cancel_token: CancellationToken,
 }
 
+/// Process-wide, so connection IDs in logs stay unique even when several
+/// managers (servers) share one log sink.
+static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1);
+
 #[derive(Debug, Clone)]
 pub struct ConnectionManager {
-    next_conn_id: Arc<AtomicU64>,
     connections: Arc<DashMap<ConnectionId, ActiveConnection>>,
     user_connections: Arc<DashMap<UserId, HashSet<ConnectionId>>>,
 }
@@ -43,7 +46,6 @@ impl Default for ConnectionManager {
 impl ConnectionManager {
     pub fn new() -> Self {
         Self {
-            next_conn_id: Arc::new(AtomicU64::new(1)),
             connections: Arc::new(DashMap::new()),
             user_connections: Arc::new(DashMap::new()),
         }
@@ -54,7 +56,7 @@ impl ConnectionManager {
         user_id: UserId,
         peer_addr: SocketAddr,
     ) -> (ConnectionId, CancellationToken) {
-        let conn_id = self.next_conn_id.fetch_add(1, Ordering::Relaxed);
+        let conn_id = NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed);
         let cancel_token = CancellationToken::new();
 
         let info = ConnectionInfo {
@@ -131,6 +133,19 @@ mod tests {
         manager.unregister(conn_id);
         assert_eq!(manager.connection_count(), 0);
         assert_eq!(manager.user_count(), 0);
+    }
+
+    /// Connection logs use these IDs to correlate events, so they must not
+    /// repeat across managers (several servers, or a rebuilt one) in a process.
+    #[test]
+    fn test_ids_are_unique_across_managers() {
+        let first = ConnectionManager::new();
+        let second = ConnectionManager::new();
+        let peer: SocketAddr = "127.0.0.1:1234".parse().unwrap();
+        let (a, _) = first.register(1, peer);
+        let (b, _) = second.register(1, peer);
+        let (c, _) = ConnectionManager::new().register(1, peer);
+        assert!(a != b && b != c && a != c, "{a} {b} {c}");
     }
 
     #[test]

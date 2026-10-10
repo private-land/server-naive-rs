@@ -148,7 +148,7 @@ async fn main() -> Result<()> {
     let cli = config::CliArgs::parse_args();
     cli.validate()?;
 
-    let _logger_guard = logger::init_logger(
+    let logger_guard = logger::init_logger(
         &cli.log_mode,
         crate::logging::UdpLogPolicy {
             window: cli.udp_log_window,
@@ -255,16 +255,17 @@ async fn main() -> Result<()> {
 
     let conn_manager_for_shutdown = conn_manager.clone();
 
-    let server = Arc::new(
-        Server::builder()
-            .authenticator(authenticator)
-            .stats(Arc::clone(&stats_collector) as Arc<dyn core::hooks::StatsCollector>)
-            .router(router)
-            .conn_manager(conn_manager)
-            .conn_config(conn_config)
-            .dns_cache(dns_cache)
-            .build(),
-    );
+    let mut builder = Server::builder()
+        .authenticator(authenticator)
+        .stats(Arc::clone(&stats_collector) as Arc<dyn core::hooks::StatsCollector>)
+        .router(router)
+        .conn_manager(conn_manager)
+        .conn_config(conn_config)
+        .dns_cache(dns_cache);
+    if let Some(sink) = logger_guard.connection_sink() {
+        builder = builder.connection_log_sink(sink);
+    }
+    let server = Arc::new(builder.build());
 
     // Background tasks: user sync, traffic reporting, heartbeat
     let task_config = TaskConfig {

@@ -50,7 +50,6 @@ pub struct LoggerGuard {
 
 impl LoggerGuard {
     /// `None` when INFO is disabled, so tunnels carry no log handle at all.
-    #[allow(dead_code)] // TEMP(connection-logs): wired in task 4
     pub fn connection_sink(&self) -> Option<LogSink> {
         self.connection_sink.clone()
     }

@@ -14,6 +14,10 @@ pub struct Server {
     pub conn_manager: ConnectionManager,
     pub conn_config: ConnConfig,
     pub dns_cache: DnsCache,
+    /// Connection event sink; `None` when INFO logging is off, so tunnels
+    /// carry no log handle and skip all logging work.
+    #[allow(dead_code)] // TEMP(connection-logs): wired in task 6
+    pub connection_log: Option<crate::logging::LogSink>,
 }
 
 impl Server {
@@ -29,6 +33,7 @@ pub struct ServerBuilder {
     conn_manager: Option<ConnectionManager>,
     conn_config: Option<ConnConfig>,
     dns_cache: Option<DnsCache>,
+    connection_log: Option<crate::logging::LogSink>,
 }
 
 impl Default for ServerBuilder {
@@ -46,6 +51,7 @@ impl ServerBuilder {
             conn_manager: None,
             conn_config: None,
             dns_cache: None,
+            connection_log: None,
         }
     }
 
@@ -79,6 +85,11 @@ impl ServerBuilder {
         self
     }
 
+    pub fn connection_log_sink(mut self, sink: crate::logging::LogSink) -> Self {
+        self.connection_log = Some(sink);
+        self
+    }
+
     pub fn build(self) -> Server {
         let dns_cache = self.dns_cache.expect("dns_cache is required");
         Server {
@@ -90,6 +101,7 @@ impl ServerBuilder {
             conn_manager: self.conn_manager.unwrap_or_default(),
             conn_config: self.conn_config.expect("conn_config is required"),
             dns_cache,
+            connection_log: self.connection_log,
         }
     }
 }
