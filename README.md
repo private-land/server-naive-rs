@@ -9,6 +9,7 @@ Rust implementation of the [NaiveProxy](https://github.com/klzgrad/naiveproxy) s
 - **Connect-RPC panel integration** — Fetches node config, syncs users, reports traffic, and sends heartbeat via gRPC/QUIC
 - **ACL routing** — Rule-based outbound routing with geo-data support and private IP blocking
 - **Hot reload** — Automatic user list sync with connection kick on user removal/change
+- **Connection logs** — At `info`, one line for each user tunnel that connected and for each UDP-over-TCP target (deduplicated per tunnel), with the user, client address and actual target; asynchronous and bounded, so a connection never waits for log output; see [Connection logs](#connection-logs)
 - **Auto resource tuning** — Derives max connections from `min(cpu_throughput, ram_budget, fd_limit)`
 - **Graceful shutdown** — Connection draining, panel unregister, a final traffic report, and signal handling (SIGINT/SIGTERM); see [Panel client behavior](#panel-client-behavior)
 
@@ -71,6 +72,49 @@ server-agent can require every RPC to carry the node's token (`Authorization: Be
 - With neither set, the node sends no token. An agent in `compat` mode lets it through (counted as missing); one in `enforce` mode refuses it. A wrong or revoked token is refused in both modes.
 - When the agent refuses the startup `Config` (`unauthenticated` or `permission_denied`), the agent exits with an error that says to check the node token; systemd restarts it under its restart policy.
 - The token never appears in the log, in errors, or in the `Debug` output of the CLI arguments.
+
+### Connection logs
+
+Set `X_PANDA_NAIVE_LOG_MODE=info` (or `--log_mode info`; `debug` and `trace` include it) to log user tunnels. Each CONNECT tunnel whose outbound connected is one line, and so is each target of a UDP-over-TCP tunnel (deduplicated per tunnel, see below):
+
+```text
+26-10-09 12:00:01  INFO server_naive_agent::connection_log: client target connected user_id=42 conn_id=7 peer=198.51.100.8:51000 transport="h2" protocol="tcp" target_ip=192.0.2.5 target_domain="example.com" target_port=443
+```
+
+| Field | Meaning |
+|-------|---------|
+| `user_id` | The panel user ID (never the UUID or any other credential) |
+| `conn_id` | The tunnel's ID, unique within the process; TCP and UoT tunnels share the counter |
+| `peer` | The client address of the TLS (h2) or QUIC (h3) connection. IPv4 clients appear as plain IPv4 even on the dual-stack listeners; for h3 it is the address when the connection was accepted |
+| `transport` | `"h2"` or `"h3"` |
+| `protocol` | `"tcp"` (CONNECT) or `"udp"` (UDP-over-TCP) |
+| `target_ip` | See below; `unknown` when not observable |
+| `target_domain` | The host the client sent as a name, as sent (an IP sent as a name stays a name); `"unknown"` for an IP request. Cut to 2048 bytes |
+| `target_port` | The requested port |
+
+`target_ip` is what the tunnel actually reached:
+
+- **Direct** (including custom-dial `direct` outbounds): the peer IP of the socket that connected. When several resolved addresses are tried and the first one is dead, this is the one that answered, not the first DNS answer.
+- **Proxy outbound** (SOCKS5/HTTP): `unknown` for a name, since the proxy's address is not the target; an IP request logs that IP.
+- **UoT connect mode**: the address the UDP socket connected to, logged once. **UoT per-packet mode**: the address a datagram was sent to, after it was sent in full.
+
+A TCP line means the outbound dial returned, before the relay starts (the server answers 200 before it dials, so it is not a client acknowledgement). Failed dials, timeouts, router rejections and failed authentication are not logged at INFO; their DEBUG lines are unchanged. Logging performs no extra DNS or reverse lookups.
+
+Each UoT tunnel keeps a lazy, bounded history of the targets it logged, keyed by the sent-to address and the requested name: a repeated target is suppressed for `--udp_log_window` (default `30s`) after it was last logged, alternating targets included, and the least recently used of `--udp_log_capacity` targets (default `16`, `1`–`256`) is evicted. `--udp_log_window 0s` logs every target change (a repeated target in a row stays suppressed). Both also read `X_PANDA_NAIVE_UDP_LOG_WINDOW` and `X_PANDA_NAIVE_UDP_LOG_CAPACITY`.
+
+Every record is exactly one line. Client-supplied names are escaped wherever they are logged. In connection events, `target_domain` uses Rust debug escaping (a newline appears as `\n`, a right-to-left override as `\u{202e}`); in the `target` field of DEBUG lines, control characters (C0, DEL and C1), U+2028/2029 and the bidirectional controls U+200E/200F, U+202A–202E and U+2066–2069 show as `\u{..}` (a newline as `\u{a}`). Every other record, including error messages that quote a name, is escaped by the writer: line feeds and carriage returns (as `\n`, `\r`), the other C0 control characters except tabs, and DEL (as `\x07` and so on), and U+0085, U+2028/2029 and the bidirectional controls U+200E/200F, U+202A–202E and U+2066–2069 (as `\u{..}`); records longer than 8 KiB are cut (`... [truncated]`). Client text therefore cannot start a new log line.
+
+Output is asynchronous and bounded: records go through an 8,192-record queue to a dedicated writer thread (64 KiB buffer), and a connection never waits for stdout. A connection event reserves its queue slot before it is built, so on a full queue the tunnel reads no event time, queries no socket and copies no name (the UoT dedup check before it does read a monotonic clock). Ordinary log lines are formatted on the calling thread and copied into the queue only if admitted. When the queue is full, new records (at any level) are dropped. When a counter changed, the writer reports it after processing records, at most once every 30 s, and once more before exiting if a change is still unreported, as a line from target `server_naive_agent::logging`:
+
+```text
+26-10-09 12:00:31  WARN server_naive_agent::logging: dropped_total=120 io_errors_total=0
+```
+
+`dropped_total` counts records refused at the queue; `io_errors_total` counts write and flush errors, not lost lines. Both at zero does not mean nothing was lost. On exit the agent stops accepting records and waits at most one second for the writer; with stdout blocked it exits anyway and the remaining records are lost. These are best-effort logs, not an audit trail. With INFO off, tunnels carry no log handle at all.
+
+The targets above (`server_naive_agent::...`) are those of the release binary. Unit tests and benchmarks build the library crate, whose lines read `server_naive_rs::...`.
+
+**Upgrading:** `--log_mode` now defaults to `error`, so a node with no `X_PANDA_NAIVE_LOG_MODE` no longer prints its startup INFO lines (such as `Node initialized`). Set `X_PANDA_NAIVE_LOG_MODE=info` to keep them; connection logs then turn on as well. Dependencies (pingora, quiche, the panel client, the ACL engine) now follow `log_mode` too, but are never more verbose than `info`.
 
 ## Panel client behavior
 
@@ -150,7 +194,9 @@ src/
   config.rs        — CLI argument parsing, panel config deserialization
   config_auto.rs   — Max connections auto-derivation from system resources
   acl.rs           — ACL routing engine (geo-data, SOCKS5/HTTP outbounds)
-  logger.rs        — Tracing setup with local-time formatting
+  logger.rs        — Tracing setup: log_mode filters, connection log sink
+  logging.rs       — Bounded log queue and writer thread, connection event format
+  connection_log.rs — Per-tunnel connection log context, UoT target dedup
   error.rs         — Error types
   net.rs           — Socket helpers
   uot.rs           — UDP-over-TCP framing
