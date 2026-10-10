@@ -202,6 +202,7 @@ pub async fn process_h2_request_pingora(
             target,
             peer_addr,
             user_id,
+            &credential,
             tunnel,
             "h2",
         )
@@ -343,7 +344,17 @@ pub async fn process_h3_request_quiche(
     let combined = tokio::io::join(reader, writer);
     let padded = NaivePaddedTransport::new(combined);
 
-    process_tunnel(server, padded, target, peer_addr, user_id, tunnel, "h3").await
+    process_tunnel(
+        server,
+        padded,
+        target,
+        peer_addr,
+        user_id,
+        &credential,
+        tunnel,
+        "h3",
+    )
+    .await
 }
 
 // ── Shared tunnel logic ───────────────────────────────────────────────────────
@@ -373,13 +384,16 @@ async fn route_tunnel(server: &Server, target: &Address) -> Option<Tunnel> {
 }
 
 /// Common post-auth tunnel processing (works for both H2 and H3).
-/// `transport` is `"h2"` or `"h3"`, for connection logs.
+/// `credential` is what authenticated `user_id`; `transport` is `"h2"` or
+/// `"h3"`, for connection logs.
+#[allow(clippy::too_many_arguments)]
 async fn process_tunnel<T>(
     server: &Server,
     mut padded: NaivePaddedTransport<T>,
     target: Address,
     peer_addr: SocketAddr,
     user_id: UserId,
+    credential: &str,
     tunnel: Tunnel,
     transport: &'static str,
 ) -> Result<()>
@@ -392,6 +406,14 @@ where
         server.conn_manager.unregister(conn_id);
         log::debug!(conn_id = conn_id, "Connection unregistered");
     });
+    // The panel updates its users before it kicks the removed ones, so a
+    // request authenticated just before an update can register just after
+    // its kick. Authenticating again, now that a kick would reach this
+    // tunnel, closes that gap.
+    if server.authenticator.authenticate(credential) != Some(user_id) {
+        log::debug!(peer = %peer_addr, user_id = user_id, "Tunnel dropped: user removed or changed during setup");
+        return Ok(());
+    }
     let log = ConnectionLog::new(
         server.connection_log.as_ref(),
         user_id,
@@ -545,6 +567,20 @@ where
 
 // ── Outbound connect handlers ─────────────────────────────────────────────────
 
+/// Waits for an outbound `dial` unless the tunnel is kicked first (`None`).
+/// A kick that lands as the dial completes wins too: a kicked tunnel never
+/// relays or logs a target, and the connection it may have made is dropped.
+async fn unless_kicked<T>(
+    cancel_token: &CancellationToken,
+    dial: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    tokio::select! {
+        biased;
+        _ = cancel_token.cancelled() => None,
+        dialed = dial => (!cancel_token.is_cancelled()).then_some(dialed),
+    }
+}
+
 /// Collapse a resolved IP list into a `ResolveInfo` (one IPv4 + one IPv6) that a
 /// custom-dial `Direct` handler consumes instead of re-resolving. All IPs have
 /// already passed the router's private-IP (SSRF) check. Both families must be
@@ -589,12 +625,15 @@ where
             acl_addr = acl_addr.with_resolve_info(resolve_info_from_ips(ips));
         }
 
-        let mut remote_stream = match tokio::time::timeout(
+        let dial = tokio::time::timeout(
             server.conn_config.connect_timeout,
             handler.dial_tcp(&mut acl_addr),
-        )
-        .await
-        {
+        );
+        let Some(dialed) = unless_kicked(&cancel_token, dial).await else {
+            log::debug!(peer = %peer_addr, "Connection kicked");
+            return Ok(());
+        };
+        let mut remote_stream = match dialed {
             Ok(Ok(s)) => s,
             Ok(Err(e)) => {
                 log::debug!(peer = %peer_addr, target = %target, error = %e, "Direct connect failed");
@@ -627,7 +666,12 @@ where
     // connect timeout so a dead preferred-family address falls back to the
     // other; otherwise resolve from the address variant. connect_direct owns its
     // per-address timeouts, so it is not wrapped here.
-    let mut remote_stream = match connect_direct(server, target, resolved.as_deref()).await {
+    let dial = connect_direct(server, target, resolved.as_deref());
+    let Some(dialed) = unless_kicked(&cancel_token, dial).await else {
+        log::debug!(peer = %peer_addr, "Connection kicked");
+        return Ok(());
+    };
+    let mut remote_stream = match dialed {
         Ok(s) => s,
         Err(e) => {
             log::debug!(peer = %peer_addr, target = %target, error = %e, "TCP connect failed");
@@ -740,12 +784,15 @@ where
     use acl::{Addr as AclAddr, AsyncOutbound};
 
     let mut acl_addr = AclAddr::new(target.host().into_owned(), target.port());
-    let mut remote_stream = match tokio::time::timeout(
+    let dial = tokio::time::timeout(
         server.conn_config.connect_timeout,
         handler.dial_tcp(&mut acl_addr),
-    )
-    .await
-    {
+    );
+    let Some(dialed) = unless_kicked(&cancel_token, dial).await else {
+        log::debug!(peer = %peer_addr, "Connection kicked");
+        return Ok(());
+    };
+    let mut remote_stream = match dialed {
         Ok(Ok(s)) => s,
         Ok(Err(e)) => {
             log::debug!(peer = %peer_addr, target = %target, error = %e, "Proxy connect failed");
@@ -1001,6 +1048,7 @@ mod tests {
             target,
             PEER.parse().unwrap(),
             42,
+            TEST_UUID,
             Tunnel::Tcp(outbound),
             transport,
         );
@@ -1026,6 +1074,7 @@ mod tests {
             target,
             PEER.parse().unwrap(),
             42,
+            TEST_UUID,
             Tunnel::Tcp(outbound),
             transport,
         );
@@ -1351,6 +1400,89 @@ mod tests {
         }
         .with_subscriber(subscriber)
         .await;
+    }
+
+    /// A user removed (or whose UUID changed) after its request was
+    /// authenticated, but before its tunnel was registered, missed the kick:
+    /// the tunnel authenticates again once registered, and ends before
+    /// reaching its target, TCP and UoT alike.
+    #[tokio::test]
+    async fn test_user_removed_during_setup_gets_no_tunnel() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_port = listener.local_addr().unwrap().port();
+        let (_output, _writer, sink, _guard) = log_capture();
+        // The credential no longer authenticates: the panel removed it.
+        let server = log_test_server(sink, "a-newer-credential", Duration::from_secs(2));
+        for (name, target, tunnel) in [
+            (
+                "tcp",
+                Address::IPv4([127, 0, 0, 1], target_port),
+                Tunnel::Tcp(OutboundType::Direct {
+                    resolved: None,
+                    dialer: None,
+                }),
+            ),
+            (
+                "uot",
+                Address::Domain("sp.udp-over-tcp.arpa".into(), 0),
+                Tunnel::Uot(uot::UotVersion::V1),
+            ),
+        ] {
+            let (client, io) = tokio::io::duplex(64 * 1024);
+            let tunnel = process_tunnel(
+                &server,
+                NaivePaddedTransport::new(io),
+                target,
+                PEER.parse().unwrap(),
+                42,
+                TEST_UUID,
+                tunnel,
+                "h2",
+            );
+            // The client stays open: only the re-check can end the tunnel.
+            tokio::time::timeout(Duration::from_secs(2), tunnel)
+                .await
+                .unwrap_or_else(|_| panic!("{name}: the tunnel went on"))
+                .unwrap();
+            drop(client);
+            assert_eq!(server.conn_manager.connection_count(), 0, "{name}");
+        }
+        let accepted = tokio::time::timeout(Duration::from_millis(100), listener.accept()).await;
+        assert!(accepted.is_err(), "the TCP tunnel reached its target");
+    }
+
+    /// A kick that lands while the outbound is still dialing ends the
+    /// tunnel at once: it neither waits for the dial nor logs a target.
+    #[tokio::test]
+    async fn test_kick_during_dial_ends_the_tunnel() {
+        let silent_proxy = spawn_http_proxy(ProxyReply::Silent).await;
+        let (output, _writer, sink, guard) = log_capture();
+        // The dial alone would take this long.
+        let server = log_test_server(sink, TEST_UUID, Duration::from_secs(30));
+        let (_client, io) = tokio::io::duplex(64 * 1024);
+        let tunnel = process_tunnel(
+            &server,
+            NaivePaddedTransport::new(io),
+            Address::Domain("unresolved.invalid".into(), 443),
+            PEER.parse().unwrap(),
+            42,
+            TEST_UUID,
+            Tunnel::Tcp(http_proxy(silent_proxy)),
+            "h2",
+        );
+        let kick = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(server.conn_manager.kick_user(42), 1);
+        };
+        let (result, ()) =
+            tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(tunnel, kick) })
+                .await
+                .expect("the kick did not end the tunnel");
+        result.unwrap();
+        assert_eq!(server.conn_manager.connection_count(), 0);
+        drop(guard);
+        let text = output.text();
+        assert!(event_lines(&text).is_empty(), "{text}");
     }
 
     /// A DNS cache whose every lookup fails, as for the UoT magic names.
