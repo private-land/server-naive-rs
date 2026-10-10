@@ -508,6 +508,29 @@ impl TestQueue {
     }
 }
 
+/// In-memory log output for tests; clones share one buffer.
+#[cfg(test)]
+#[derive(Clone, Default)]
+pub(crate) struct MemoryOutput(Arc<std::sync::Mutex<Vec<u8>>>);
+
+#[cfg(test)]
+impl MemoryOutput {
+    pub(crate) fn text(&self) -> String {
+        String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+    }
+}
+
+#[cfg(test)]
+impl Write for MemoryOutput {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -627,27 +650,9 @@ mod tests {
         assert_eq!(cache.at_with_offset(at, |_| time::UtcOffset::UTC), first);
     }
 
-    #[derive(Clone, Default)]
-    struct Output(Arc<Mutex<Vec<u8>>>);
-    impl Write for Output {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-
-    impl Output {
-        fn text(&self) -> String {
-            String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
-        }
-    }
-
     #[test]
     fn worker_formats_event_time_and_flushes_every_accepted_event() {
-        let output = Output::default();
+        let output = MemoryOutput::default();
         let (writer, guard) = start_log_worker(output.clone(), 1024).unwrap();
         let sink = writer.connection_sink(true, UdpLogPolicy::default());
         let at = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
@@ -758,7 +763,7 @@ mod tests {
             domain: Some(Arc::new("dns.example".into())),
             port: 53,
         };
-        let output = Output::default();
+        let output = MemoryOutput::default();
         drain(
             output.clone(),
             [direct_ip, unknown_ip, udp].map(Record::Connection),
@@ -818,7 +823,7 @@ mod tests {
         let forged = format!(
             "x.invalid\n26-10-09 12:00:00  INFO {EVENT_TARGET}: client target connected user_id=7\r\u{2028}\u{202e}\"\\end"
         );
-        let output = Output::default();
+        let output = MemoryOutput::default();
         drain(output.clone(), [target_event(1, forged)]);
         let text = output.text();
         assert_eq!(text.lines().count(), 1, "{text}");
@@ -831,7 +836,7 @@ mod tests {
 
     #[test]
     fn full_batches_lose_no_records_at_boundaries() {
-        let output = Output::default();
+        let output = MemoryOutput::default();
         drain(
             output.clone(),
             (0..1000).map(|id| target_event(id, "example.com".into())),
@@ -853,7 +858,7 @@ mod tests {
 
     #[test]
     fn connection_events_align_with_tracing_prefix() {
-        let output = Output::default();
+        let output = MemoryOutput::default();
         let (writer, guard) = start_log_worker(output.clone(), 64).unwrap();
         let sink = writer.connection_sink(true, UdpLogPolicy::default());
         let subscriber = tracing_subscriber::fmt()
@@ -910,7 +915,7 @@ mod tests {
     }
 
     /// Waits (bounded) until `needle` has been written to `output`.
-    fn wait_for(output: &Output, needle: &str) {
+    fn wait_for(output: &MemoryOutput, needle: &str) {
         let deadline = Instant::now() + Duration::from_secs(3);
         while !output.text().contains(needle) {
             assert!(Instant::now() < deadline, "{needle:?} never written");
@@ -923,7 +928,7 @@ mod tests {
     /// repeat the warning after every batch.
     #[test]
     fn loss_report_only_when_counters_change() {
-        let output = Output::default();
+        let output = MemoryOutput::default();
         let (sender, receiver) = tokio::sync::mpsc::channel(8);
         let counters = Arc::new(Counters::default());
         counters.dropped.store(3, Ordering::Relaxed);
@@ -969,7 +974,7 @@ mod tests {
 
     #[test]
     fn shutdown_reports_loss_after_last_periodic_report() {
-        let output = Output::default();
+        let output = MemoryOutput::default();
         let (sender, receiver) = tokio::sync::mpsc::channel(8);
         let counters = Arc::new(Counters::default());
         counters.dropped.store(1, Ordering::Relaxed);
@@ -1057,7 +1062,7 @@ mod tests {
     /// requested host). Every record must stay on exactly one line.
     #[test]
     fn ordinary_records_are_escaped_to_one_line() {
-        let output = Output::default();
+        let output = MemoryOutput::default();
         let (writer, guard) = start_log_worker(output.clone(), 64).unwrap();
         let subscriber = tracing_subscriber::fmt()
             .with_writer(writer.clone())
@@ -1084,7 +1089,7 @@ mod tests {
     #[test]
     fn ordinary_records_escape_bidi_controls() {
         let bidi = "\u{200e}\u{200f}\u{202a}\u{202b}\u{202c}\u{202d}\u{202e}\u{2066}\u{2067}\u{2068}\u{2069}";
-        let output = Output::default();
+        let output = MemoryOutput::default();
         drain(
             output.clone(),
             [Record::Text(
@@ -1100,7 +1105,7 @@ mod tests {
 
     #[test]
     fn oversized_text_is_truncated_with_marker() {
-        let output = Output::default();
+        let output = MemoryOutput::default();
         let (mut writer, guard) = start_log_worker(output.clone(), 8).unwrap();
         let mut long = vec![b'a'; 20_000];
         long.push(b'\n');

@@ -15,6 +15,7 @@
 //! AsyncRead + AsyncWrite + Send + 'static>`.
 
 use crate::acl;
+use crate::connection_log::ConnectionLog;
 use crate::core::{copy_bidirectional_with_stats, hooks, Address, Server, UserId};
 use crate::logger::log;
 use crate::transport::pingora_session::{run_session_bridge, BRIDGE_BUF};
@@ -203,6 +204,7 @@ pub async fn process_h2_request_pingora(
             peer_addr,
             user_id,
             outbound_type,
+            "h2",
         )
         .await
     });
@@ -343,12 +345,22 @@ pub async fn process_h3_request_quiche(
     let combined = tokio::io::join(reader, writer);
     let padded = NaivePaddedTransport::new(combined);
 
-    process_tunnel(server, padded, target, peer_addr, user_id, outbound_type).await
+    process_tunnel(
+        server,
+        padded,
+        target,
+        peer_addr,
+        user_id,
+        outbound_type,
+        "h3",
+    )
+    .await
 }
 
 // ── Shared tunnel logic ───────────────────────────────────────────────────────
 
 /// Common post-auth tunnel processing (works for both H2 and H3).
+/// `transport` is `"h2"` or `"h3"`, for connection logs.
 async fn process_tunnel<T>(
     server: &Server,
     mut padded: NaivePaddedTransport<T>,
@@ -356,6 +368,7 @@ async fn process_tunnel<T>(
     peer_addr: SocketAddr,
     user_id: UserId,
     outbound_type: hooks::OutboundType,
+    transport: &'static str,
 ) -> Result<()>
 where
     T: tokio::io::AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -366,6 +379,13 @@ where
         server.conn_manager.unregister(conn_id);
         log::debug!(conn_id = conn_id, "Connection unregistered");
     });
+    let log = ConnectionLog::new(
+        server.connection_log.as_ref(),
+        user_id,
+        conn_id,
+        peer_addr,
+        transport,
+    );
 
     // Record request stat.
     server.stats.record_request(user_id);
@@ -403,6 +423,7 @@ where
                 peer_addr,
                 user_id,
                 cancel_token,
+                &log,
             )
             .await
         }
@@ -415,6 +436,7 @@ where
                 peer_addr,
                 user_id,
                 cancel_token,
+                &log,
             )
             .await
         }
@@ -536,6 +558,7 @@ async fn handle_direct_connect<T>(
     peer_addr: SocketAddr,
     user_id: UserId,
     cancel_token: CancellationToken,
+    log: &ConnectionLog<'_>,
 ) -> Result<()>
 where
     T: tokio::io::AsyncRead + AsyncWrite + Unpin,
@@ -569,6 +592,9 @@ where
             }
         };
 
+        log.target_connected("tcp", target, || {
+            remote_stream.peer_addr().ok().map(|a| a.ip())
+        });
         log::debug!(peer = %peer_addr, target = %target, "Connected to remote (direct via handler)");
         return relay(
             server,
@@ -595,6 +621,11 @@ where
         }
     };
 
+    // The peer of the socket that connected, not the first DNS candidate:
+    // connect_ip_list may have skipped dead addresses.
+    log.target_connected("tcp", target, || {
+        remote_stream.peer_addr().ok().map(|a| a.ip())
+    });
     log::debug!(peer = %peer_addr, target = %target, "Connected to remote (direct)");
     relay(
         server,
@@ -678,6 +709,7 @@ async fn connect_direct(
 }
 
 /// Handle connection via ACL proxy outbound.
+#[allow(clippy::too_many_arguments)]
 async fn handle_proxy_connect<T>(
     server: &Server,
     padded: &mut NaivePaddedTransport<T>,
@@ -686,6 +718,7 @@ async fn handle_proxy_connect<T>(
     peer_addr: SocketAddr,
     user_id: UserId,
     cancel_token: CancellationToken,
+    log: &ConnectionLog<'_>,
 ) -> Result<()>
 where
     T: tokio::io::AsyncRead + AsyncWrite + Unpin,
@@ -710,6 +743,8 @@ where
         }
     };
 
+    // The socket's peer is the proxy, never the target.
+    log.target_connected("tcp", target, || None);
     log::debug!(peer = %peer_addr, target = %target, handler = ?handler, "Connected via proxy");
     relay(
         server,
@@ -848,5 +883,534 @@ mod tests {
         let b = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 3));
         let result = connect_ip_list(&[a, b], port, true, std::time::Duration::from_secs(1)).await;
         assert!(result.is_err(), "all-dead list must return an error");
+    }
+
+    // ── Connection logs ──────────────────────────────────────────────────────
+
+    use crate::config::ConnConfig;
+    use crate::core::hooks::{Authenticator, OutboundRouter, OutboundType, StatsCollector};
+    use crate::logging::{
+        start_log_worker, CachedLocalTime, LogGuard, LogSink, LogWriter, MemoryOutput, UdpLogPolicy,
+    };
+    use std::time::Duration;
+    use tokio::io::AsyncReadExt;
+    use tokio::net::TcpListener;
+    use tokio::sync::mpsc;
+    use tokio_quiche::http3::driver::{InboundFrame, IncomingH3Headers, OutboundFrame};
+
+    /// Target of connection events in this build (lib or bin).
+    const EVENT_TARGET: &str = concat!(env!("CARGO_CRATE_NAME"), "::connection_log");
+    const TEST_UUID: &str = "00000000-test-uuid-not-logged";
+    const PEER: &str = "198.51.100.8:51000";
+
+    /// A log worker writing to memory, and the sink main.rs would hand out.
+    fn log_capture() -> (MemoryOutput, LogWriter, LogSink, LogGuard) {
+        let output = MemoryOutput::default();
+        let (writer, guard) = start_log_worker(output.clone(), 1024).unwrap();
+        let sink = writer.connection_sink(true, UdpLogPolicy::default());
+        (output, writer, sink, guard)
+    }
+
+    /// Lines that ARE connection events: the event header right after the
+    /// 17-byte timestamp, not event-like text somewhere inside a line.
+    fn event_lines(text: &str) -> Vec<&str> {
+        let header = format!("  INFO {EVENT_TARGET}: client target connected ");
+        text.lines()
+            .filter(|line| line.get(17..).is_some_and(|rest| rest.starts_with(&header)))
+            .collect()
+    }
+
+    /// Accepts exactly one credential, as user 42.
+    struct OnlyCredential(&'static str);
+    impl Authenticator for OnlyCredential {
+        fn authenticate(&self, credential: &str) -> Option<UserId> {
+            (credential == self.0).then_some(42)
+        }
+    }
+
+    struct NoopStats;
+    impl StatsCollector for NoopStats {
+        fn record_request(&self, _user_id: UserId) {}
+        fn record_upload(&self, _user_id: UserId, _bytes: u64) {}
+        fn record_download(&self, _user_id: UserId, _bytes: u64) {}
+    }
+
+    struct RejectAll;
+    #[async_trait::async_trait]
+    impl OutboundRouter for RejectAll {
+        async fn route(&self, _addr: &Address) -> OutboundType {
+            OutboundType::Reject
+        }
+    }
+
+    /// `process_tunnel` takes the outbound as given; the router (reject all)
+    /// only answers the h3 entry tests.
+    fn log_test_server(sink: LogSink, credential: &'static str, connect: Duration) -> Server {
+        Server::builder()
+            .authenticator(Arc::new(OnlyCredential(credential)))
+            .stats(Arc::new(NoopStats))
+            .router(Arc::new(RejectAll))
+            .conn_config(ConnConfig {
+                idle_timeout: Duration::from_secs(5),
+                uplink_only_timeout: Duration::from_secs(1),
+                downlink_only_timeout: Duration::from_secs(1),
+                connect_timeout: connect,
+                request_timeout: Duration::from_secs(5),
+                tls_handshake_timeout: Duration::from_secs(10),
+                buffer_size: 32 * 1024,
+                tcp_backlog: 1024,
+                tcp_nodelay: true,
+                max_connections: 1024,
+            })
+            .dns_cache(dns_cache_rs::DnsCache::new())
+            .connection_log_sink(sink)
+            .build()
+    }
+
+    /// Runs one tunnel for user 42 from `PEER` whose client closes at once,
+    /// so a connected relay ends as soon as the target closes too.
+    async fn run_tunnel(
+        server: &Server,
+        target: Address,
+        outbound: OutboundType,
+        transport: &'static str,
+    ) -> Result<()> {
+        let (client, io) = tokio::io::duplex(64 * 1024);
+        drop(client);
+        let tunnel = process_tunnel(
+            server,
+            NaivePaddedTransport::new(io),
+            target,
+            PEER.parse().unwrap(),
+            42,
+            outbound,
+            transport,
+        );
+        tokio::time::timeout(Duration::from_secs(10), tunnel)
+            .await
+            .expect("tunnel did not end")
+    }
+
+    /// Runs one tunnel for user 42 from `PEER` and requires its event to be
+    /// written while the tunnel is still relaying (the client is open), not
+    /// when it ends; then closes the client and waits for the tunnel.
+    async fn run_tunnel_logged_while_open(
+        server: &Server,
+        output: &MemoryOutput,
+        target: Address,
+        outbound: OutboundType,
+        transport: &'static str,
+    ) -> Result<()> {
+        let (client, io) = tokio::io::duplex(64 * 1024);
+        let tunnel = process_tunnel(
+            server,
+            NaivePaddedTransport::new(io),
+            target,
+            PEER.parse().unwrap(),
+            42,
+            outbound,
+            transport,
+        );
+        tokio::pin!(tunnel);
+        // Well inside the relay's 5 s idle timeout.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while event_lines(&output.text()).is_empty() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "no event while the tunnel was open: {}",
+                output.text()
+            );
+            tokio::select! {
+                result = &mut tunnel => panic!("tunnel ended before its event: {result:?}"),
+                _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+            }
+        }
+        drop(client);
+        tokio::time::timeout(Duration::from_secs(10), tunnel)
+            .await
+            .expect("tunnel did not end")
+    }
+
+    /// A target that reads each connection to EOF, then closes it.
+    async fn spawn_target() -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    while matches!(stream.read(&mut buf).await, Ok(n) if n > 0) {}
+                });
+            }
+        });
+        port
+    }
+
+    #[derive(Clone, Copy)]
+    enum ProxyReply {
+        /// 200, then read to EOF and close.
+        Established,
+        /// Close right after reading the request.
+        Close,
+        /// Never answer; hold the connection until the client goes away.
+        Silent,
+    }
+
+    /// A fake HTTP proxy: reads one CONNECT request per connection.
+    async fn spawn_http_proxy(reply: ProxyReply) -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    let mut buf = [0u8; 1024];
+                    while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match stream.read(&mut buf).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => request.extend_from_slice(&buf[..n]),
+                        }
+                    }
+                    match reply {
+                        ProxyReply::Established => {
+                            let established = b"HTTP/1.1 200 Connection established\r\n\r\n";
+                            if stream.write_all(established).await.is_err() {
+                                return;
+                            }
+                        }
+                        ProxyReply::Close => return,
+                        ProxyReply::Silent => {}
+                    }
+                    while matches!(stream.read(&mut buf).await, Ok(n) if n > 0) {}
+                });
+            }
+        });
+        port
+    }
+
+    fn http_proxy(port: u16) -> OutboundType {
+        let http = acl::Http::new(format!("127.0.0.1:{port}"));
+        OutboundType::Proxy(Arc::new(acl::OutboundHandler::Http(Arc::new(http))))
+    }
+
+    /// `target_ip` is what the outbound actually reached: the connected
+    /// socket's peer for direct (not the first DNS candidate), unknown behind
+    /// a proxy (its socket's peer is the proxy), or the requested literal IP.
+    #[tokio::test]
+    async fn test_target_logs_follow_actual_outbound() {
+        let target_port = spawn_target().await;
+        let proxy_port = spawn_http_proxy(ProxyReply::Established).await;
+        let localhost: IpAddr = "127.0.0.1".parse().unwrap();
+        // Only 127.0.0.1 listens on the port, so the first candidate fails.
+        let first_dead: Arc<[IpAddr]> = Arc::from(["::1".parse().unwrap(), localhost]);
+        let custom_dial = Arc::new(acl::OutboundHandler::Direct {
+            inner: Arc::new(acl::Direct::new()),
+            custom_dial: true,
+        });
+        let unresolved = Address::Domain("unresolved.invalid".into(), target_port);
+        let ipv6: std::net::Ipv6Addr = "2001:db8::8".parse().unwrap();
+        let cases = [
+            (
+                "direct, first candidate dead",
+                OutboundType::Direct {
+                    resolved: Some(first_dead),
+                    dialer: None,
+                },
+                unresolved.clone(),
+                "127.0.0.1",
+                "unresolved.invalid",
+                target_port,
+            ),
+            (
+                "custom-dial direct",
+                OutboundType::Direct {
+                    resolved: Some(Arc::from([localhost])),
+                    dialer: Some(custom_dial),
+                },
+                unresolved,
+                "127.0.0.1",
+                "unresolved.invalid",
+                target_port,
+            ),
+            (
+                "proxy, domain",
+                http_proxy(proxy_port),
+                Address::Domain("unresolved.invalid".into(), 443),
+                "unknown",
+                "unresolved.invalid",
+                443,
+            ),
+            (
+                "proxy, IPv4",
+                http_proxy(proxy_port),
+                Address::IPv4([203, 0, 113, 8], 443),
+                "203.0.113.8",
+                "unknown",
+                443,
+            ),
+            (
+                "proxy, IPv6",
+                http_proxy(proxy_port),
+                Address::IPv6(ipv6.octets(), 443),
+                "2001:db8::8",
+                "unknown",
+                443,
+            ),
+        ];
+        for (name, outbound, target, ip, domain, port) in cases {
+            let (output, _writer, sink, guard) = log_capture();
+            let server = log_test_server(sink, TEST_UUID, Duration::from_secs(2));
+            run_tunnel_logged_while_open(&server, &output, target, outbound, "h2")
+                .await
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+            drop(guard);
+            let text = output.text();
+            let events = event_lines(&text);
+            assert_eq!(events.len(), 1, "{name}: {text}");
+            let line = events[0];
+            for field in [
+                "user_id=42 ".to_owned(),
+                "conn_id=".to_owned(),
+                format!("peer={PEER} "),
+                "transport=\"h2\" ".to_owned(),
+                "protocol=\"tcp\" ".to_owned(),
+                format!("target_ip={ip} "),
+                format!("target_domain=\"{domain}\" "),
+            ] {
+                assert!(line.contains(&field), "{name}: no {field:?} in {line}");
+            }
+            assert!(
+                line.ends_with(&format!(" target_port={port}")),
+                "{name}: {line}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_h3_transport_field() {
+        let target_port = spawn_target().await;
+        let (output, _writer, sink, guard) = log_capture();
+        let server = log_test_server(sink, TEST_UUID, Duration::from_secs(2));
+        let direct = OutboundType::Direct {
+            resolved: None,
+            dialer: None,
+        };
+        let target = Address::IPv4([127, 0, 0, 1], target_port);
+        run_tunnel_logged_while_open(&server, &output, target, direct, "h3")
+            .await
+            .unwrap();
+        drop(guard);
+        let text = output.text();
+        let events = event_lines(&text);
+        assert_eq!(events.len(), 1, "{text}");
+        assert!(
+            events[0].contains(" transport=\"h3\" protocol=\"tcp\" target_ip=127.0.0.1 "),
+            "{}",
+            events[0]
+        );
+    }
+
+    /// Only a connected outbound is logged: a refused direct dial, a proxy
+    /// that drops the handshake and a proxy that never answers log nothing.
+    #[tokio::test]
+    async fn test_failed_outbound_emits_no_target_event() {
+        let closed_port = {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let closing_proxy = spawn_http_proxy(ProxyReply::Close).await;
+        let silent_proxy = spawn_http_proxy(ProxyReply::Silent).await;
+        let localhost: IpAddr = "127.0.0.1".parse().unwrap();
+        let cases = [
+            (
+                "direct refused",
+                OutboundType::Direct {
+                    resolved: Some(Arc::from([localhost])),
+                    dialer: None,
+                },
+                Address::Domain("unresolved.invalid".into(), closed_port),
+                None,
+            ),
+            (
+                "proxy closes the handshake",
+                http_proxy(closing_proxy),
+                Address::Domain("unresolved.invalid".into(), 443),
+                None,
+            ),
+            (
+                "proxy never answers",
+                http_proxy(silent_proxy),
+                Address::Domain("unresolved.invalid".into(), 443),
+                Some("Proxy connect timeout"),
+            ),
+        ];
+        for (name, outbound, target, expected_error) in cases {
+            let (output, _writer, sink, guard) = log_capture();
+            let server = log_test_server(sink, TEST_UUID, Duration::from_millis(100));
+            let error = run_tunnel(&server, target, outbound, "h2")
+                .await
+                .expect_err(name);
+            if let Some(expected) = expected_error {
+                assert_eq!(error.to_string(), expected, "{name}");
+            }
+            drop(guard);
+            let text = output.text();
+            assert!(event_lines(&text).is_empty(), "{name}: {text}");
+        }
+    }
+
+    fn basic_auth(credential: &str) -> String {
+        let encoded =
+            base64::engine::general_purpose::STANDARD.encode(format!("user:{credential}"));
+        format!("Basic {encoded}")
+    }
+
+    /// An h3 CONNECT as tokio-quiche hands it to the handler, built in memory
+    /// (so the headers skip quiche's wire decoding), with the receiving end
+    /// of its response frames and the sender of its (unused) body.
+    fn h3_connect(
+        authority: &str,
+        proxy_authorization: &str,
+    ) -> (
+        IncomingH3Headers,
+        mpsc::Receiver<OutboundFrame>,
+        mpsc::Sender<InboundFrame>,
+    ) {
+        use quiche::h3::Header;
+        let (send, responses) = mpsc::channel::<OutboundFrame>(8);
+        let (body, recv) = mpsc::channel::<InboundFrame>(8);
+        let headers = IncomingH3Headers {
+            stream_id: 0,
+            headers: vec![
+                Header::new(b":method", b"CONNECT"),
+                Header::new(b":authority", authority.as_bytes()),
+                Header::new(b"padding", b"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
+                Header::new(b"proxy-authorization", proxy_authorization.as_bytes()),
+            ],
+            send: tokio_util::sync::PollSender::new(send),
+            recv,
+            read_fin: false,
+            h3_audit_stats: Arc::new(tokio_quiche::http3::H3AuditStats::new(0)),
+        };
+        (headers, responses, body)
+    }
+
+    fn response_status(responses: &mut mpsc::Receiver<OutboundFrame>) -> Vec<u8> {
+        use quiche::h3::NameValue as _;
+        match responses.try_recv() {
+            Ok(OutboundFrame::Headers(headers, _)) => headers
+                .iter()
+                .find(|h| h.name() == b":status")
+                .map(|h| h.value().to_vec())
+                .expect("no :status"),
+            Ok(_) => panic!("first response frame is not headers"),
+            Err(e) => panic!("no response: {e}"),
+        }
+    }
+
+    /// Runs the h3 entry with every diagnostic at `level` captured into the
+    /// same queue as connection events. A returned error is logged the way
+    /// `quiche_runner` logs it, outside the entry future.
+    async fn run_h3_entry(
+        server: &Server,
+        writer: &LogWriter,
+        headers: IncomingH3Headers,
+        level: tracing::Level,
+    ) {
+        use tracing::instrument::WithSubscriber as _;
+        let peer: SocketAddr = PEER.parse().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(writer.clone())
+            .with_ansi(false)
+            .with_target(true)
+            .with_timer(CachedLocalTime)
+            .with_max_level(level)
+            .finish();
+        async {
+            if let Err(e) = process_h3_request_quiche(server, headers, peer).await {
+                log::debug!(peer = %peer, error = %e, "H3-quiche request error");
+            }
+        }
+        .with_subscriber(subscriber)
+        .await;
+    }
+
+    /// A client-chosen `:authority` that a router rejects shows up only
+    /// escaped inside its DEBUG line: no forged record, no forged event.
+    #[tokio::test]
+    async fn test_rejected_domain_cannot_forge_log_lines() {
+        let (output, writer, sink, guard) = log_capture();
+        let server = log_test_server(sink, TEST_UUID, Duration::from_secs(2));
+        let forged = "x.invalid\n26-10-09 12:00:00  INFO server_naive_agent::connection_log: client target connected user_id=7:443";
+        let (headers, mut responses, _body) = h3_connect(forged, &basic_auth(TEST_UUID));
+        run_h3_entry(&server, &writer, headers, tracing::Level::DEBUG).await;
+        assert_eq!(response_status(&mut responses), b"403");
+        drop(guard);
+        let text = output.text();
+        let rejected: Vec<_> = text
+            .lines()
+            .filter(|line| line.contains("H3-quiche connection rejected"))
+            .collect();
+        assert_eq!(rejected.len(), 1, "{text}");
+        assert!(
+            rejected[0].contains(r"target=x.invalid\u{a}26-10-09 12:00:00  INFO server_naive_agent::connection_log: client target connected user_id=7:443"),
+            "{text}"
+        );
+        assert!(
+            !text
+                .lines()
+                .any(|line| line.starts_with("26-10-09 12:00:00")),
+            "{text}"
+        );
+        assert!(event_lines(&text).is_empty(), "{text}");
+    }
+
+    /// No diagnostic, at any level, carries the credential: neither the UUID
+    /// nor the encoded `Proxy-Authorization` value.
+    #[tokio::test]
+    async fn test_logs_never_contain_credentials() {
+        let valid = basic_auth(TEST_UUID);
+        let malformed = format!("Basic {TEST_UUID}!");
+        let cases = [
+            (
+                "authenticated, then rejected by the router",
+                TEST_UUID,
+                valid.clone(),
+                b"403",
+                &[
+                    "Authentication successful",
+                    "H3-quiche CONNECT authenticated",
+                ][..],
+            ),
+            (
+                "wrong credential",
+                "another-credential",
+                valid.clone(),
+                b"407",
+                &["Authentication failed", "H3-quiche request error"][..],
+            ),
+            (
+                "malformed Proxy-Authorization",
+                TEST_UUID,
+                malformed,
+                b"407",
+                &["H3-quiche request error"][..],
+            ),
+        ];
+        for (name, accepted, header, status, expected) in cases {
+            let (output, writer, sink, guard) = log_capture();
+            let server = log_test_server(sink, accepted, Duration::from_secs(2));
+            let (headers, mut responses, _body) = h3_connect("example.com:443", &header);
+            run_h3_entry(&server, &writer, headers, tracing::Level::TRACE).await;
+            assert_eq!(response_status(&mut responses), status, "{name}");
+            drop(guard);
+            let text = output.text();
+            for line in expected {
+                assert!(text.contains(line), "{name}: no {line:?} in {text}");
+            }
+            let encoded = header.strip_prefix("Basic ").unwrap();
+            assert!(!text.contains(TEST_UUID), "{name}: {text}");
+            assert!(!text.contains(encoded), "{name}: {text}");
+        }
     }
 }

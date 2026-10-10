@@ -447,6 +447,154 @@ mod tests {
                            // teardown reaps the thread.
     }
 
+    /// Connection logs end to end: real pingora, an h2 client from
+    /// 127.0.0.1 through the dual-stack `[::]` listener, one echo round
+    /// trip. The client address is logged as plain IPv4 and the credential
+    /// never appears. Events go through the sink straight to the output, so
+    /// no tracing subscriber is involved (pingora runs on its own runtime).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pingora_h2_connect_logs_user_source_and_target() {
+        use crate::logging::{start_log_worker, MemoryOutput, UdpLogPolicy};
+        use base64::Engine as _;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        const UUID: &str = "00000000-test-uuid-not-logged";
+        struct OnlyUuid;
+        impl Authenticator for OnlyUuid {
+            fn authenticate(&self, credential: &str) -> Option<UserId> {
+                (credential == UUID).then_some(42)
+            }
+        }
+
+        install_crypto();
+        let (cert_file, key_file, cert_der) = gen_cert_files();
+        let port = pre_bind_port();
+        let output = MemoryOutput::default();
+        let (writer, guard) = start_log_worker(output.clone(), 1024).unwrap();
+        let dns_cache = dns_cache_rs::DnsCache::new();
+        let server = Arc::new(
+            Server::builder()
+                .authenticator(Arc::new(OnlyUuid))
+                .stats(Arc::new(NoopStats))
+                .router(Arc::new(DirectRouter::with_cache(false, dns_cache.clone())))
+                .conn_config(test_conn_config())
+                .dns_cache(dns_cache)
+                .connection_log_sink(writer.connection_sink(true, UdpLogPolicy::default()))
+                .build(),
+        );
+        let cfg = make_test_server_config(port, cert_file.path(), key_file.path());
+        let cancel = CancellationToken::new();
+        let _pingora_thread = spawn_pingora(server, cfg, cancel);
+        wait_for_port(port, Duration::from_secs(10)).await;
+
+        let echo = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_port = echo.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut stream, _) = echo.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            while let Ok(n) = stream.read(&mut buf).await {
+                if n == 0 || stream.write_all(&buf[..n]).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert_der).unwrap();
+        let mut tls_config = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        tls_config.alpn_protocols = vec![b"h2".to_vec()];
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(tls_config));
+        let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("tcp connect");
+        let client_port = tcp.local_addr().unwrap().port();
+        let server_name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+        let tls = connector.connect(server_name, tcp).await.expect("tls");
+        let (mut h2_client, conn) = h2::client::handshake(tls).await.expect("h2 handshake");
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+
+        let credential = base64::engine::general_purpose::STANDARD.encode(format!("user:{UUID}"));
+        let req = http::Request::builder()
+            .method(http::Method::CONNECT)
+            .uri(format!("127.0.0.1:{echo_port}"))
+            .header("padding", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+            .header("proxy-authorization", format!("Basic {credential}"))
+            .body(())
+            .unwrap();
+        let (resp_fut, mut send_stream) = h2_client.send_request(req, false).expect("send_request");
+        let resp = tokio::time::timeout(Duration::from_secs(5), resp_fut)
+            .await
+            .expect("recv_response timeout")
+            .expect("recv_response error");
+        assert_eq!(resp.status(), http::StatusCode::OK);
+
+        // Naive padding frames, the first 8 each way: [2B length]
+        // [1B padding length][data][padding]. The echo may come back split
+        // over several frames.
+        send_stream
+            .send_data(
+                bytes::Bytes::from_static(&[0, 4, 0, b'p', b'i', b'n', b'g']),
+                false,
+            )
+            .expect("send ping");
+        let mut body = resp.into_body();
+        let mut received = Vec::new();
+        let mut echoed = Vec::new();
+        while echoed.len() < 4 {
+            if received.len() >= 3 {
+                let len = usize::from(u16::from_be_bytes([received[0], received[1]]));
+                let frame = 3 + len + usize::from(received[2]);
+                if received.len() >= frame {
+                    echoed.extend_from_slice(&received[3..3 + len]);
+                    received.drain(..frame);
+                    continue;
+                }
+            }
+            let chunk = tokio::time::timeout(Duration::from_secs(5), body.data())
+                .await
+                .expect("echo timeout")
+                .expect("tunnel closed before the echo")
+                .expect("body error");
+            let _ = body.flow_control().release_capacity(chunk.len());
+            received.extend_from_slice(&chunk);
+        }
+        assert_eq!(echoed, b"ping");
+        let _ = send_stream.send_data(bytes::Bytes::new(), true);
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !output.text().contains("client target connected") {
+            assert!(std::time::Instant::now() < deadline, "no connection event");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        drop(guard);
+        let text = output.text();
+        let events: Vec<_> = text
+            .lines()
+            .filter(|line| line.contains("client target connected"))
+            .collect();
+        assert_eq!(events.len(), 1, "{text}");
+        for field in [
+            "user_id=42 ".to_owned(),
+            format!("peer=127.0.0.1:{client_port} "),
+            "transport=\"h2\" ".to_owned(),
+            "protocol=\"tcp\" ".to_owned(),
+            "target_ip=127.0.0.1 ".to_owned(),
+        ] {
+            assert!(events[0].contains(&field), "no {field:?} in {}", events[0]);
+        }
+        assert!(
+            events[0].ends_with(&format!(" target_port={echo_port}")),
+            "{}",
+            events[0]
+        );
+        assert!(!text.contains(UUID), "{text}");
+        assert!(!text.contains(&credential), "{text}");
+    }
+
     /// #3: TCP keepalive must be explicitly set so dead peers are detected
     /// in ~45s (3 × 15s) instead of the OS default (~11 minutes on Linux).
     #[test]

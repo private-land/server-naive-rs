@@ -9,7 +9,6 @@ use std::time::SystemTime;
 
 /// What every connection event of one tunnel shares. Borrows the sink from
 /// the `Server`, so a tunnel never clones the queue sender.
-#[allow(dead_code)] // TEMP(connection-logs): wired in task 6
 pub struct ConnectionLog<'a> {
     sink: Option<&'a LogSink>,
     user_id: UserId,
@@ -22,7 +21,6 @@ pub struct ConnectionLog<'a> {
 impl<'a> ConnectionLog<'a> {
     /// `sink` is `None` when INFO logging is off; every method then returns
     /// at once without running its closure.
-    #[allow(dead_code)] // TEMP(connection-logs): wired in task 6
     pub fn new(
         sink: Option<&'a LogSink>,
         user_id: UserId,
@@ -56,7 +54,6 @@ impl<'a> ConnectionLog<'a> {
     /// `peer_addr` system call) runs only after the queue admitted the event;
     /// `None` from it means the target IP is not observable (proxy outbound,
     /// or no peer yet), and a literal IP request then logs the requested IP.
-    #[allow(dead_code)] // TEMP(connection-logs): wired in task 6
     pub fn target_connected(
         &self,
         protocol: &'static str,
@@ -134,33 +131,17 @@ fn canonical_peer(peer: SocketAddr) -> SocketAddr {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::logging::start_log_worker;
-    use std::io::{self, Write};
+    use crate::logging::{start_log_worker, MemoryOutput};
     use std::net::SocketAddrV6;
-    use std::sync::Mutex;
-
-    #[derive(Clone, Default)]
-    struct Output(Arc<Mutex<Vec<u8>>>);
-
-    impl Write for Output {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
 
     /// Runs `log` against a real worker and returns every written line.
     fn logged_lines(log: impl FnOnce(&LogSink)) -> Vec<String> {
-        let output = Output::default();
+        let output = MemoryOutput::default();
         let (writer, guard) = start_log_worker(output.clone(), 64).unwrap();
         let sink = writer.connection_sink(true, UdpLogPolicy::default());
         log(&sink);
         drop(guard);
-        let text = String::from_utf8(output.0.lock().unwrap().clone()).unwrap();
-        text.lines().map(str::to_owned).collect()
+        output.text().lines().map(str::to_owned).collect()
     }
 
     fn tunnel(sink: &LogSink, peer: SocketAddr) -> ConnectionLog<'_> {

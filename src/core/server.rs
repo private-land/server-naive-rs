@@ -16,7 +16,6 @@ pub struct Server {
     pub dns_cache: DnsCache,
     /// Connection event sink; `None` when INFO logging is off, so tunnels
     /// carry no log handle and skip all logging work.
-    #[allow(dead_code)] // TEMP(connection-logs): wired in task 6
     pub connection_log: Option<crate::logging::LogSink>,
 }
 
