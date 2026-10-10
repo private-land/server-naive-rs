@@ -9,7 +9,6 @@ use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::mpsc::{Receiver, Sender};
 use tracing_subscriber::fmt::{format::Writer, time::FormatTime};
 
-#[allow(dead_code)] // TEMP(connection-logs): wired in task 2
 pub const LOG_QUEUE_CAPACITY: usize = 8192;
 /// Longest ordinary record kept, so every record fits the 64 KiB output buffer.
 const MAX_TEXT_BYTES: usize = 8 * 1024;
@@ -86,7 +85,6 @@ pub struct LogWriter {
 }
 
 impl LogWriter {
-    #[allow(dead_code)] // TEMP(connection-logs): wired in task 2
     pub fn connection_sink(&self, enabled: bool, udp_policy: UdpLogPolicy) -> LogSink {
         LogSink {
             writer: self.clone(),
@@ -285,7 +283,6 @@ pub struct LogGuard {
     done: mpsc::Receiver<()>,
 }
 
-#[allow(dead_code)] // TEMP(connection-logs): wired in task 2
 impl Drop for LogGuard {
     fn drop(&mut self) {
         self.writer.stopping.store(true, Ordering::Release);
@@ -298,7 +295,6 @@ impl Drop for LogGuard {
 
 /// Spawn a writer thread, without requiring a Tokio runtime on the caller.
 /// Retain the returned guard until shutdown. Capacity is measured in records.
-#[allow(dead_code)] // TEMP(connection-logs): wired in task 2
 pub fn start_log_worker(
     output: impl Write + Send + 'static,
     capacity: usize,
@@ -360,7 +356,6 @@ impl TimestampCache {
 }
 
 /// Per-thread, per-second local timestamp cache for ordinary tracing messages.
-#[allow(dead_code)] // TEMP(connection-logs): wired in task 2
 #[derive(Clone, Copy)]
 pub struct CachedLocalTime;
 impl FormatTime for CachedLocalTime {

@@ -148,7 +148,8 @@ async fn main() -> Result<()> {
     let cli = config::CliArgs::parse_args();
     cli.validate()?;
 
-    logger::init_logger(&cli.log_mode);
+    let _logger_guard =
+        logger::init_logger(&cli.log_mode, crate::logging::UdpLogPolicy::default())?;
 
     log::info!(
         server_host = %cli.server_host,
