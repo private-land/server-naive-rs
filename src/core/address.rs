@@ -11,12 +11,38 @@ pub enum Address {
     Domain(String, u16),
 }
 
+/// Log-safe: only logs (`target = %target`) display an `Address`; dialing
+/// and routing use `host()`. A domain is client-chosen text, so control
+/// and bidirectional-control characters print as `\u{..}` and a backslash
+/// as `\\`: the name can neither end the line nor reorder it.
 impl std::fmt::Display for Address {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use std::fmt::Write;
         match self {
             Address::IPv4(ip, port) => write!(f, "{}:{}", Ipv4Addr::from(*ip), port),
             Address::IPv6(ip, port) => write!(f, "[{}]:{}", Ipv6Addr::from(*ip), port),
-            Address::Domain(domain, port) => write!(f, "{}:{}", domain, port),
+            Address::Domain(domain, port) => {
+                for c in domain.chars() {
+                    match c {
+                        '\\' => f.write_str("\\\\")?,
+                        c if c.is_control()
+                            || matches!(
+                                c,
+                                '\u{2028}'
+                                    | '\u{2029}'
+                                    | '\u{200e}'
+                                    | '\u{200f}'
+                                    | '\u{202a}'..='\u{202e}'
+                                    | '\u{2066}'..='\u{2069}'
+                            ) =>
+                        {
+                            write!(f, "\\u{{{:x}}}", c as u32)?
+                        }
+                        c => f.write_char(c)?,
+                    }
+                }
+                write!(f, ":{port}")
+            }
         }
     }
 }
@@ -99,6 +125,34 @@ mod tests {
     fn test_display_ipv4() {
         let addr = Address::IPv4([8, 8, 8, 8], 53);
         assert_eq!(addr.to_string(), "8.8.8.8:53");
+    }
+
+    /// `Display` feeds DEBUG/WARN log fields (`target = %target`); the
+    /// client-chosen name must not break or reorder the line there.
+    #[test]
+    fn test_display_escapes_domain_for_logs() {
+        let forged = "a.example\n26-10-03 00:00:00 INFO forged\r\u{2028}\u{202e}\\";
+        let shown = Address::Domain(forged.into(), 443).to_string();
+        assert_eq!(
+            shown,
+            "a.example\\u{a}26-10-03 00:00:00 INFO forged\\u{d}\\u{2028}\\u{202e}\\\\:443"
+        );
+        assert!(!shown.contains(['\n', '\r']));
+        // Dialing still uses the raw name; ordinary names display unchanged.
+        assert_eq!(Address::Domain(forged.into(), 443).host(), forged);
+        assert_eq!(
+            Address::Domain("例子.example".into(), 53).to_string(),
+            "例子.example:53"
+        );
+        assert_eq!(
+            Address::IPv4([192, 0, 2, 1], 80).to_string(),
+            "192.0.2.1:80"
+        );
+        let ipv6: Ipv6Addr = "2001:db8::1".parse().unwrap();
+        assert_eq!(
+            Address::IPv6(ipv6.octets(), 443).to_string(),
+            "[2001:db8::1]:443"
+        );
     }
 
     #[test]

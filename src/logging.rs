@@ -44,7 +44,6 @@ impl Default for UdpLogPolicy {
 }
 
 /// One successful tunnel target, with raw values only: the worker formats it.
-#[allow(dead_code)] // TEMP(connection-logs): wired in task 5
 #[derive(Debug)]
 pub(crate) struct ConnectionEvent {
     pub at: SystemTime,
@@ -175,7 +174,6 @@ fn bounded_text(bytes: &[u8]) -> Vec<u8> {
 
 /// The logged prefix of a target domain: at most `MAX_LOGGED_DOMAIN_BYTES`,
 /// cut at a character boundary. Borrows; never allocates.
-#[allow(dead_code)] // TEMP(connection-logs): wired in task 5
 pub(crate) fn bounded_domain(name: &str) -> &str {
     if name.len() <= MAX_LOGGED_DOMAIN_BYTES {
         return name;
@@ -261,11 +259,9 @@ fn append_text_line(line: &mut Vec<u8>, text: &[u8]) {
 pub struct LogSink {
     writer: LogWriter,
     enabled: bool,
-    #[allow(dead_code)] // TEMP(connection-logs): wired in task 7
     pub(crate) udp_policy: UdpLogPolicy,
 }
 
-#[allow(dead_code)] // TEMP(connection-logs): wired in task 5
 impl LogSink {
     pub(crate) fn enabled(&self) -> bool {
         self.enabled && !self.writer.stopping.load(Ordering::Acquire)
@@ -515,6 +511,8 @@ impl TestQueue {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::connection_log::ConnectionLog;
+    use crate::core::Address;
     use std::sync::Mutex;
 
     fn event_at(at: SystemTime, conn_id: u64, domain: Option<&str>) -> ConnectionEvent {
@@ -544,6 +542,67 @@ mod tests {
         assert!(!disabled.emit(|| panic!("disabled sink built an event")));
         assert!(queue.try_recv_event().is_none());
         assert_eq!(writer.dropped_records(), 1);
+    }
+
+    fn tunnel(sink: Option<&LogSink>) -> ConnectionLog<'_> {
+        ConnectionLog::new(sink, 42, 9, "192.0.2.1:5000".parse().unwrap(), "h2")
+    }
+
+    #[test]
+    fn full_or_disabled_queue_skips_connection_event_construction() {
+        let (sink, writer, mut queue) = test_sink(1);
+        let target = Address::Domain("example.com".into(), 443);
+        assert!(tunnel(Some(&sink)).target_connected("tcp", &target, || None));
+        assert!(!tunnel(Some(&sink))
+            .target_connected("tcp", &target, || panic!("full queue queried peer")));
+        assert_eq!(writer.dropped_records(), 1);
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue.try_recv_event().unwrap().conn_id, 9);
+        assert!(queue.try_recv_event().is_none());
+
+        assert!(
+            !tunnel(None).target_connected("tcp", &target, || panic!("logging off queried peer"))
+        );
+        let disabled = writer.connection_sink(false, UdpLogPolicy::default());
+        assert!(!tunnel(Some(&disabled))
+            .target_connected("tcp", &target, || panic!("disabled sink queried peer")));
+        assert!(queue.try_recv_event().is_none());
+    }
+
+    #[test]
+    fn admitted_event_owns_name_and_occurrence_time() {
+        let (sink, _writer, mut queue) = test_sink(1);
+        let mut target = Address::Domain("example.com".into(), 443);
+        let before = SystemTime::now();
+        assert!(tunnel(Some(&sink))
+            .target_connected("tcp", &target, || Some("192.0.2.2".parse().unwrap())));
+        let after = SystemTime::now();
+        if let Address::Domain(domain, _) = &mut target {
+            domain.clear();
+        }
+        let event = queue.try_recv_event().expect("admitted event");
+        assert!(event.at >= before && event.at <= after);
+        assert_eq!((event.user_id, event.conn_id), (42, 9));
+        assert_eq!((event.transport, event.protocol), ("h2", "tcp"));
+        assert_eq!(event.domain.as_deref().unwrap().as_str(), "example.com");
+        assert_eq!(event.ip.unwrap().to_string(), "192.0.2.2");
+        assert_eq!(event.port, 443);
+    }
+
+    #[test]
+    fn emit_udp_builds_domain_only_after_admission() {
+        let (sink, writer, mut queue) = test_sink(1);
+        let ip: IpAddr = "2001:db8::53".parse().unwrap();
+        let name = Arc::new(String::from("dns.example"));
+        assert!(tunnel(Some(&sink)).emit_udp(ip, 53, || Some(name.clone())));
+        assert!(!tunnel(Some(&sink)).emit_udp(ip, 53, || panic!("full queue built a domain")));
+        assert_eq!(writer.dropped_records(), 1);
+        assert!(!tunnel(None).emit_udp(ip, 53, || panic!("logging off built a domain")));
+        let event = queue.try_recv_event().expect("admitted event");
+        assert_eq!(event.protocol, "udp");
+        assert_eq!((event.ip, event.port), (Some(ip), 53));
+        assert!(Arc::ptr_eq(event.domain.as_ref().unwrap(), &name));
+        assert!(queue.try_recv_event().is_none());
     }
 
     #[test]

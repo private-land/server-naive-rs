@@ -11,6 +11,7 @@ mod acl;
 mod business;
 mod config;
 mod config_auto;
+mod connection_log;
 mod core;
 mod error;
 mod handler;

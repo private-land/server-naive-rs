@@ -2,6 +2,7 @@ pub mod acl;
 pub mod business;
 pub mod config;
 pub mod config_auto;
+pub mod connection_log;
 pub mod core;
 pub mod error;
 pub mod handler;
