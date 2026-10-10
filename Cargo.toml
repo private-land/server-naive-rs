@@ -109,6 +109,10 @@ harness = false
 name = "uot_alloc"
 harness = false
 
+[[bench]]
+name = "connection_log"
+harness = false
+
 [profile.release]
 opt-level = 3
 lto = "fat"
