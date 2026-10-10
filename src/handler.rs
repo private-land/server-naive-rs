@@ -407,6 +407,7 @@ where
             user_id,
             peer_addr,
             cancel_token,
+            &log,
         )
         .await;
     }

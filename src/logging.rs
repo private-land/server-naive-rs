@@ -186,7 +186,6 @@ pub(crate) fn bounded_domain(name: &str) -> &str {
 }
 
 /// `bounded_domain` for an owned name, cut in place without copying.
-#[allow(dead_code)] // TEMP(connection-logs): wired in task 7
 pub(crate) fn bound_domain_in_place(name: &mut String) {
     let len = bounded_domain(name).len();
     name.truncate(len);
