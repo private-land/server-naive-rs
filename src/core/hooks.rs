@@ -21,6 +21,9 @@ pub trait StatsCollector: Send + Sync {
     fn record_download(&self, user_id: UserId, bytes: u64);
 }
 
+// `async_trait` marks the boxed future it returns `#[must_use]`, which the
+// future already is; clippy 1.99 reports that as `double_must_use`.
+#[allow(clippy::double_must_use)]
 #[async_trait]
 pub trait OutboundRouter: Send + Sync {
     async fn route(&self, addr: &Address) -> OutboundType;
