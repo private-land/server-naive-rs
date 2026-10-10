@@ -8,7 +8,7 @@ Rust implementation of the [NaiveProxy](https://github.com/klzgrad/naiveproxy) s
 - **HTTP/3 / QUIC** — Experimental H3 transport mode (panel-configured)
 - **Connect-RPC panel integration** — Fetches node config, syncs users, reports traffic, and sends heartbeat via gRPC/QUIC
 - **ACL routing** — Rule-based outbound routing with geo-data support and private IP blocking, for CONNECT targets and for each UDP-over-TCP target; see [UDP-over-TCP](#udp-over-tcp)
-- **Hot reload** — Automatic user list sync with connection kick on user removal/change
+- **Hot reload** — Automatic user list sync with connection kick on user removal/change; a tunnel still being set up when its user is removed or changed is ended too (it authenticates again once registered)
 - **Connection logs** — At `info`, one line for each user tunnel that connected and for each UDP-over-TCP target (deduplicated per tunnel), with the user, client address and actual target; asynchronous and bounded, so a connection never waits for log output; see [Connection logs](#connection-logs)
 - **Auto resource tuning** — Derives max connections from `min(cpu_throughput, ram_budget, fd_limit)`
 - **Graceful shutdown** — Connection draining, panel unregister, a final traffic report, and signal handling (SIGINT/SIGTERM); see [Panel client behavior](#panel-client-behavior)
@@ -44,7 +44,7 @@ server-naive-agent \
 | `--refresh_geodata` | `X_PANDA_NAIVE_REFRESH_GEODATA` | `false` | Force refresh geoip/geosite databases on startup |
 | `--panel_ip_version` | `X_PANDA_NAIVE_PANEL_IP_VERSION` | `v4` | Panel connection IP version: `v4` / `v6` / `auto` |
 | `--max_connections` | `X_PANDA_NAIVE_MAX_CONNECTIONS` | `auto` | Max concurrent connections. `auto` derives a cap from system resources; pass a positive integer to override. |
-| `--conn_idle_timeout` | `X_PANDA_NAIVE_CONN_IDLE_TIMEOUT` | `5m` | Connection idle timeout |
+| `--conn_idle_timeout` | `X_PANDA_NAIVE_CONN_IDLE_TIMEOUT` | `60s` | Tunnel idle timeout: a TCP tunnel ends once neither direction has moved data for this long, a UDP-over-TCP tunnel once no datagram has been relayed either way (see [UDP-over-TCP](#udp-over-tcp)) |
 | `--tcp_connect_timeout` | `X_PANDA_NAIVE_TCP_CONNECT_TIMEOUT` | `5s` | TCP connect timeout to target |
 | `--request_timeout` | `X_PANDA_NAIVE_REQUEST_TIMEOUT` | `5s` | Request header read timeout |
 | `--tls_handshake_timeout` | `X_PANDA_NAIVE_TLS_HANDSHAKE_TIMEOUT` | `10s` | TLS handshake timeout |
@@ -82,7 +82,9 @@ Clients carry UDP over a CONNECT tunnel to the magic address `sp.v2.udp-over-tcp
 - UDP through a SOCKS5 or HTTP outbound is not supported: a target routed to one is dropped like a rejected one (a QUIC client then falls back to TCP, which uses the proxy). A `direct` outbound's dialing options (bind address or device, IP mode, TCP options) do not apply to UDP.
 - **Per-packet mode** (v1, and v2 without connect): a datagram whose target is rejected, cannot be resolved, is not valid UTF-8 or cannot be sent is dropped alone, with a DEBUG line, and the tunnel goes on. Each tunnel keeps up to 32 routes for 30 s, drops included. An unknown address type ends the tunnel. **Connect mode** (v2): a refused target ends the tunnel before anything is sent.
 - Datagrams leave from a socket of the destination's family (the IPv4 one bound when the tunnel opens, the IPv6 one at the first IPv6 destination), so IPv4 and IPv6 targets work on macOS and on hosts with `bindv6only` too. Replies from IPv4 targets are tagged as IPv4.
-- Only datagrams sent count as upload traffic.
+- Only datagrams sent count as upload traffic. A zero-length datagram is relayed like any other, both ways.
+- Like a TCP tunnel, a UoT tunnel ends once no datagram has been relayed either way (sent to a target, or a reply written to the client) for `--conn_idle_timeout`; a client that stopped reading counts as idle. A tunnel whose request has not arrived within that time ends too.
+- A kick (the user removed or its UUID changed) ends the tunnel at once: also one still opening (a client stopped inside its request, a target still being routed). Datagrams the tunnel has not begun to send are dropped, and a reply the client is not reading is abandoned. When the client closes its sending side, the reply being written gets up to 5 s to finish before the tunnel closes, unless a kick comes first.
 
 To refuse all UDP, add the ACL rule `reject(all, udp/0-65535)`: tunnels still open, and their datagrams are dropped. A rule naming the magic address has no effect, since that address is not routed.
 
