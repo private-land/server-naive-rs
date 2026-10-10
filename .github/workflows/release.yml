@@ -64,11 +64,18 @@ jobs:
       #   undefined aws_lc_*_CBS_*. aarch64-musl therefore uses a real
       #   aarch64-linux-musl-gcc cross toolchain (same idea as aarch64-gnu
       #   using real gcc), which produces a complete aws-lc archive.
+      # zig comes from PyPI's `ziglang` package, which cargo-zigbuild runs
+      # as `python3 -m ziglang` (it looks there before PATH): the
+      # mlugg/setup-zig action still targets the deprecated Node.js 20. The
+      # wheel's hash is pinned, as setup-zig verified the zig tarball.
       - name: Install zig (x86_64 MUSL)
         if: matrix.target == 'x86_64-unknown-linux-musl'
-        uses: mlugg/setup-zig@v2
-        with:
-          version: 0.14.1
+        run: |
+          set -euo pipefail
+          req="$RUNNER_TEMP/ziglang.txt"
+          echo "ziglang==0.14.1 --hash=sha256:6eb9d4d759b292c83810dbee2e9e8e3fbfbf01d864e6e9811bae711fd74e1c2f" > "$req"
+          python3 -m pip install --require-hashes -r "$req"
+          python3 -m ziglang version
 
       - name: Install cargo-zigbuild (x86_64 MUSL)
         if: matrix.target == 'x86_64-unknown-linux-musl'
@@ -128,7 +135,7 @@ jobs:
           cd target/${{ matrix.target }}/release
           tar czf ../../../${{ env.BINARY_NAME }}-${{ matrix.target }}.tar.gz ${{ env.BINARY_NAME }}
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ${{ env.BINARY_NAME }}-${{ matrix.target }}
           path: ${{ env.BINARY_NAME }}-${{ matrix.target }}.tar.gz
@@ -140,7 +147,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: artifacts
           merge-multiple: true
