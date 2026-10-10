@@ -7,7 +7,7 @@ Rust implementation of the [NaiveProxy](https://github.com/klzgrad/naiveproxy) s
 - **HTTP/2 CONNECT** — TLS + H2 proxy tunneling with UUID-based Basic Auth
 - **HTTP/3 / QUIC** — Experimental H3 transport mode (panel-configured)
 - **Connect-RPC panel integration** — Fetches node config, syncs users, reports traffic, and sends heartbeat via gRPC/QUIC
-- **ACL routing** — Rule-based outbound routing with geo-data support and private IP blocking
+- **ACL routing** — Rule-based outbound routing with geo-data support and private IP blocking, for CONNECT targets and for each UDP-over-TCP target; see [UDP-over-TCP](#udp-over-tcp)
 - **Hot reload** — Automatic user list sync with connection kick on user removal/change
 - **Connection logs** — At `info`, one line for each user tunnel that connected and for each UDP-over-TCP target (deduplicated per tunnel), with the user, client address and actual target; asynchronous and bounded, so a connection never waits for log output; see [Connection logs](#connection-logs)
 - **Auto resource tuning** — Derives max connections from `min(cpu_throughput, ram_budget, fd_limit)`
@@ -72,6 +72,19 @@ server-agent can require every RPC to carry the node's token (`Authorization: Be
 - With neither set, the node sends no token. An agent in `compat` mode lets it through (counted as missing); one in `enforce` mode refuses it. A wrong or revoked token is refused in both modes.
 - When the agent refuses the startup `Config` (`unauthenticated` or `permission_denied`), the agent exits with an error that says to check the node token; systemd restarts it under its restart policy.
 - The token never appears in the log, in errors, or in the `Debug` output of the CLI arguments.
+
+### UDP-over-TCP
+
+Clients carry UDP over a CONNECT tunnel to the magic address `sp.v2.udp-over-tcp.arpa` (v2) or `sp.udp-over-tcp.arpa` (v1). That address names no destination, so it is not routed: 0.3.4 and 0.3.5 routed it, and with `--block_private_ip` on (the default) answered every UoT tunnel with 403, since DNS cannot resolve it. Instead, every UDP target is routed like a CONNECT target:
+
+- ACL rules match it as UDP (so `reject(all, udp/443)` applies), and `--block_private_ip` rejects private, loopback, link-local and multicast addresses in every spelling: IPv4, IPv6, IPv4-mapped IPv6 (`::ffff:127.0.0.1`), `::`, a name that resolves to one, an IP sent as a name.
+- A datagram goes only to the address its route checked: the router's resolved address for a name (no second lookup), or the IP itself. An IPv4-mapped address (for TCP CONNECT targets too) is judged by IPv4 ACL rules, and goes out as IPv4.
+- UDP through a SOCKS5 or HTTP outbound is not supported: a target routed to one is dropped like a rejected one (a QUIC client then falls back to TCP, which uses the proxy). A `direct` outbound's dialing options (bind address or device, IP mode, TCP options) do not apply to UDP.
+- **Per-packet mode** (v1, and v2 without connect): a datagram whose target is rejected, cannot be resolved, is not valid UTF-8 or cannot be sent is dropped alone, with a DEBUG line, and the tunnel goes on. Each tunnel keeps up to 32 routes for 30 s, drops included. An unknown address type ends the tunnel. **Connect mode** (v2): a refused target ends the tunnel before anything is sent.
+- Datagrams leave from a socket of the destination's family (the IPv4 one bound when the tunnel opens, the IPv6 one at the first IPv6 destination), so IPv4 and IPv6 targets work on macOS and on hosts with `bindv6only` too. Replies from IPv4 targets are tagged as IPv4.
+- Only datagrams sent count as upload traffic.
+
+To refuse all UDP, add the ACL rule `reject(all, udp/0-65535)`: tunnels still open, and their datagrams are dropped. A rule naming the magic address has no effect, since that address is not routed.
 
 ### Connection logs
 
@@ -189,8 +202,9 @@ First clean BoringSSL build takes ~3–6 minutes; subsequent builds are incremen
 src/
   main.rs          — Entry point, panel lifecycle, graceful shutdown
   lib.rs           — Crate root, module re-exports
-  server_runner.rs — TCP/QUIC accept loop, TLS handshake, H2/H3 setup
-  handler.rs       — HTTP CONNECT request processing, auth, relay dispatch
+  pingora_runner.rs — H2 server (pingora, TLS over TCP)
+  quiche_runner.rs — H3 server (tokio-quiche, QUIC)
+  handler.rs       — HTTP CONNECT request processing, auth, routing, relay dispatch
   config.rs        — CLI argument parsing, panel config deserialization
   config_auto.rs   — Max connections auto-derivation from system resources
   acl.rs           — ACL routing engine (geo-data, SOCKS5/HTTP outbounds)
@@ -198,8 +212,7 @@ src/
   logging.rs       — Bounded log queue and writer thread, connection event format
   connection_log.rs — Per-tunnel connection log context, UoT target dedup
   error.rs         — Error types
-  net.rs           — Socket helpers
-  uot.rs           — UDP-over-TCP framing
+  uot.rs           — UDP-over-TCP framing, per-target UDP routing and relay
   business/        — Panel type bridging (Connect-RPC manager, user/stats wrappers)
   core/
     hooks.rs       — Authenticator / StatsCollector / OutboundRouter traits
@@ -210,10 +223,10 @@ src/
     address.rs     — CONNECT target address parsing
     ip_filter.rs   — Private IP range detection
   transport/
-    tls.rs         — rustls config, ALPN negotiation
-    h2.rs          — H2 RecvStream/SendStream as AsyncRead/AsyncWrite
-    h3.rs          — H3/QUIC transport (quinn + h3)
-    padding.rs     — Random padding helpers
+    pingora_session.rs — pingora Session body ↔ tokio duplex bridge
+    quiche_stream.rs — tokio-quiche stream channels as AsyncRead/AsyncWrite
+    quiche_tls.rs  — Owned TLS cert/key paths for tokio-quiche
+    padding.rs     — Naive padding transport (first 8 frames each way)
 ```
 
 ## License

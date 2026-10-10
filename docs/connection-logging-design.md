@@ -324,15 +324,15 @@ worker 看到 `stopping` 后 `receiver.close()`，排空剩余记录、补报丢
 - `handler`（直接驱动 `process_tunnel`，显式传入 `OutboundType`）：普通直连首个候选不可达时记录实际 peer；自定义拨号直连记录实际 peer；HTTP 代理 + 域名 → `unknown`；HTTP 代理 + IP 类型 IPv4/IPv6 → 该 IP；`transport` 字段；直连失败、代理握手失败、代理连接超时（断言确实返回 `Proxy connect timeout`）都不产生事件。
 - `handler`（经真实入口 `process_h3_request_quiche`，内存构造 `IncomingH3Headers`，入口 future 绑定测试 subscriber）：拒绝路径的 DEBUG 诊断确实出现且目标被转义、没有伪造行、真实成功事件行数为零（按行解析事件头，不用全文子串）；认证成功/失败/格式错误三种请求的相应诊断确实出现，且连同按 `quiche_runner` 格式记录的返回错误在内，TRACE 下都不输出测试 UUID 或 Basic 原文。
 - 端到端（真实 pingora + h2 客户端）：从 `127.0.0.1` 接入的连接日志 `peer` 为纯 IPv4，含 `user_id`、`transport="h2"`、实际 `target_ip`、端口，且不含测试 UUID。
-- `uot`（IPv6 回环目标）：解析保留域名 / IPv4 / IPv6；FQDN 类型的 IP 文本不查 DNS，日志按原样记为域名；connect 模式一次事件；非 connect 模式 A/B 交替窗口内各一次；发送失败按现有语义结束隧道且不产生事件；INFO 关闭时无事件。
+- `uot`（IPv6 回环目标）：解析保留域名 / IPv4 / IPv6；FQDN 类型的 IP 文本不查 DNS，日志按原样记为域名；connect 模式一次事件；非 connect 模式 A/B 交替窗口内各一次；发送失败不产生事件（`fix/uot-routing` 起只丢该包、隧道继续，原为结束隧道）；INFO 关闭时无事件。
 - `Address`：`Display` 转义控制符（C0、DEL、C1）、U+2028/2029 与列举的双向控制符（U+200E/200F、U+202A–202E、U+2066–2069），`host()` 保持原值。
 - 基准：`benches/connection_log.rs` 五个场景的 ns/op 记录在实施汇报中。
 - 静态检查：无 `TEMP(connection-logs)` 残留；`main.rs` 声明了新模块。
 
 ## 12. 已知边界与本次不处理的问题
 
-- **UoT 没有逐包 ACL / 私网拦截**：`uot.rs` 的非 connect 模式对每个包直接 `resolve_target` + `send_to`，connect 模式也不经过 `OutboundRouter`。anytls 在 `17d32dc` 修复了同类问题（每个新目标走路由器、发送到路由器检查过的地址）。这是安全问题，但不属于日志改造；日志如实记录实际发送的 IP。建议另立任务。
-- **macOS 上 UoT 无法发往 IPv4 目标**：`uot.rs` 的出站 socket 绑定 `[::]:0`，Linux 允许向其 `send_to` 纯 IPv4 地址，macOS（BSD）返回 `EINVAL`。生产为 Linux，不受影响；anytls 在 F-12（`5111909`）改为按地址族各用一个 socket。本次不修，新增 UoT 测试一律使用 IPv6 回环目标。
+- **UoT 没有逐包 ACL / 私网拦截**（已在 `fix/uot-routing` 修复）：日志改造时，`uot.rs` 的非 connect 模式对每个包直接 `resolve_target` + `send_to`，connect 模式也不经过 `OutboundRouter`。现在每个 UDP 目标都经 `OutboundRouter::route_udp`（ACL 按 UDP 匹配、私网拦截），只发往路由检查过的地址；日志仍记录实际发送的 IP（IPv4-mapped 目标按 IPv4 发送与记录）。
+- **macOS 上 UoT 无法发往 IPv4 目标**（已在 `fix/uot-routing` 修复）：出站 socket 曾绑定 `[::]:0`，macOS（BSD）向其 `send_to` 纯 IPv4 地址返回 `EINVAL`。现在按地址族各用一个 socket（参照 anytls `5111909`）；日志改造时新增的 UoT 测试使用 IPv6 回环目标，之后的测试两种地址族都覆盖。
 - TCP Fast Open：目标事件表示拨号 API 返回 `Ok`，开启 `fastOpen` 的 direct 出站可能在握手完成前返回（见 3.5）；不为此改变事件挂点。
 - h3 的 `peer` 是 QUIC 接入时的快照，连接迁移后不更新。
 - `conn_id` 仅进程内唯一；跨节点检索需结合节点与时间范围。
