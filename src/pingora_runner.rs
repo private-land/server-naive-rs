@@ -723,6 +723,271 @@ mod tests {
         let _ = send_stream.send_data(bytes::Bytes::new(), true);
     }
 
+    /// An h2 client of a server on `port` trusting `cert_der`, with a large
+    /// connection window so one stream it stops reading cannot starve the
+    /// others.
+    async fn h2_client(
+        port: u16,
+        cert_der: CertificateDer<'static>,
+    ) -> h2::client::SendRequest<bytes::Bytes> {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert_der).unwrap();
+        let mut tls_config = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        tls_config.alpn_protocols = vec![b"h2".to_vec()];
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(tls_config));
+        let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("tcp connect");
+        let server_name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+        let tls = connector.connect(server_name, tcp).await.expect("tls");
+        let (client, conn) = h2::client::Builder::new()
+            .initial_connection_window_size(8 * 1024 * 1024)
+            .handshake(tls)
+            .await
+            .expect("h2 handshake");
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        client
+    }
+
+    /// Opens a CONNECT tunnel to `127.0.0.1:{target_port}` and requires 200.
+    async fn h2_connect(
+        client: &mut h2::client::SendRequest<bytes::Bytes>,
+        target_port: u16,
+    ) -> (h2::RecvStream, h2::SendStream<bytes::Bytes>) {
+        let req = http::Request::builder()
+            .method(http::Method::CONNECT)
+            .uri(format!("127.0.0.1:{target_port}"))
+            .header("padding", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+            .header("proxy-authorization", "Basic dXNlcjp1dWlk")
+            .body(())
+            .unwrap();
+        let client = client.clone().ready().await.expect("h2 ready");
+        let mut client = client;
+        let (resp_fut, send_stream) = client.send_request(req, false).expect("send_request");
+        let resp = tokio::time::timeout(Duration::from_secs(5), resp_fut)
+            .await
+            .expect("recv_response timeout")
+            .expect("recv_response error");
+        assert_eq!(resp.status(), http::StatusCode::OK);
+        (resp.into_body(), send_stream)
+    }
+
+    /// Waits for the server to reset (release) the stream of `send_stream`.
+    async fn stream_reset(
+        send_stream: &mut h2::SendStream<bytes::Bytes>,
+        limit: Duration,
+    ) -> Option<h2::Reason> {
+        tokio::time::timeout(limit, std::future::poll_fn(|cx| send_stream.poll_reset(cx)))
+            .await
+            .ok()
+            .map(|reason| reason.expect("poll_reset"))
+    }
+
+    /// How a test target ends its side after writing.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum TargetEnd {
+        /// Close the connection.
+        Close,
+        /// Keep it open, reading.
+        Hold,
+        /// Shut down its sending side only, and report what it reads.
+        HalfClose,
+    }
+
+    /// A target that writes `data` to each connection, then ends as `end`
+    /// says. With `HalfClose`, what it reads comes through the receiver.
+    async fn spawn_writing_target(
+        data: &'static [u8],
+        end: TargetEnd,
+    ) -> (u16, tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (read_tx, read_rx) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let read_tx = read_tx.clone();
+                tokio::spawn(async move {
+                    let _ = stream.write_all(data).await;
+                    if end == TargetEnd::Close {
+                        return;
+                    }
+                    if end == TargetEnd::HalfClose {
+                        let _ = stream.shutdown().await;
+                    }
+                    let mut buf = [0u8; 1024];
+                    while let Ok(n) = stream.read(&mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                        let _ = read_tx.send(buf[..n].to_vec());
+                    }
+                });
+            }
+        });
+        (port, read_rx)
+    }
+
+    /// Reads naive padding frames (`[2B length][1B padding length][data]
+    /// [padding]`, the first 8 each way) from `body` until `len` payload
+    /// bytes have arrived, releasing the window as it goes. Returns them.
+    async fn read_padded(body: &mut h2::RecvStream, len: usize) -> Vec<u8> {
+        let mut received = Vec::new();
+        let mut payload = Vec::new();
+        while payload.len() < len {
+            if received.len() >= 3 {
+                let data = usize::from(u16::from_be_bytes([received[0], received[1]]));
+                let frame = 3 + data + usize::from(received[2]);
+                if received.len() >= frame {
+                    payload.extend_from_slice(&received[3..3 + data]);
+                    received.drain(..frame);
+                    continue;
+                }
+            }
+            let chunk = tokio::time::timeout(Duration::from_secs(5), body.data())
+                .await
+                .expect("no data")
+                .expect("response ended early")
+                .expect("body error");
+            let _ = body.flow_control().release_capacity(chunk.len());
+            received.extend_from_slice(&chunk);
+        }
+        payload
+    }
+
+    /// A tunnel that ends while its client keeps the sending side open (and
+    /// keeps reading) ends the response and releases the stream at once,
+    /// instead of the request waiting for an END_STREAM the client may never
+    /// send: ended by a kick, also after the target shut down its sending
+    /// side (the client's upload still reaches it until then), or by the
+    /// relay's idle timeout once the target has closed.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pingora_h2_tunnel_end_releases_a_stream_the_client_keeps_open() {
+        install_crypto();
+        let (cert_file, key_file, cert_der) = gen_cert_files();
+        let port = pre_bind_port();
+        let server = make_test_server();
+        let conn_manager = server.conn_manager.clone();
+        let idle = server.conn_config.idle_timeout;
+        let cfg = make_test_server_config(port, cert_file.path(), key_file.path());
+        let _pingora_thread = spawn_pingora(server, cfg, CancellationToken::new());
+        wait_for_port(port, Duration::from_secs(10)).await;
+        let mut client = h2_client(port, cert_der).await;
+
+        for end in [TargetEnd::Hold, TargetEnd::HalfClose, TargetEnd::Close] {
+            let (target, mut target_read) = spawn_writing_target(b"bye", end).await;
+            let (mut body, mut send_stream) = h2_connect(&mut client, target).await;
+            assert_eq!(read_padded(&mut body, 3).await, b"bye", "{end:?}");
+            if end == TargetEnd::HalfClose {
+                // The response ends (an empty END_STREAM frame may come
+                // first), and the upload still reaches the target.
+                while let Some(chunk) = tokio::time::timeout(Duration::from_secs(5), body.data())
+                    .await
+                    .expect("response did not end")
+                {
+                    let chunk = chunk.expect("body error");
+                    assert!(chunk.is_empty(), "{end:?}: {chunk:?}");
+                }
+                send_stream
+                    .send_data(
+                        bytes::Bytes::from_static(&[0, 4, 0, b'p', b'i', b'n', b'g']),
+                        false,
+                    )
+                    .expect("send ping");
+                let mut uploaded = Vec::new();
+                while uploaded.len() < 4 {
+                    let chunk = tokio::time::timeout(Duration::from_secs(5), target_read.recv())
+                        .await
+                        .expect("the upload did not reach the target")
+                        .expect("target gone");
+                    uploaded.extend_from_slice(&chunk);
+                }
+                assert_eq!(uploaded, b"ping", "{end:?}");
+            }
+            let limit = if end == TargetEnd::Close {
+                idle + Duration::from_secs(3)
+            } else {
+                assert_eq!(conn_manager.kick_user(1), 1, "{end:?}");
+                Duration::from_secs(3)
+            };
+            // Keep reading, never finishing the request.
+            let drain = async {
+                while let Some(Ok(chunk)) = body.data().await {
+                    let _ = body.flow_control().release_capacity(chunk.len());
+                }
+                std::future::pending::<()>().await
+            };
+            let reason = tokio::select! {
+                reason = stream_reset(&mut send_stream, limit) => reason,
+                () = drain => unreachable!(),
+            };
+            assert_eq!(reason, Some(h2::Reason::NO_ERROR), "{end:?}");
+        }
+    }
+
+    /// A client that stops reading cannot hold its stream once the tunnel
+    /// is kicked: after the shutdown bound the stream is reset with an error
+    /// (its response was cut short), and the connection's other streams
+    /// carry on.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pingora_h2_kick_releases_a_stream_the_client_stopped_reading() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        static FLOOD: [u8; 4 * 1024 * 1024] = [0u8; 4 * 1024 * 1024];
+        install_crypto();
+        let (cert_file, key_file, cert_der) = gen_cert_files();
+        let port = pre_bind_port();
+        let server = make_test_server();
+        let conn_manager = server.conn_manager.clone();
+        let cfg = make_test_server_config(port, cert_file.path(), key_file.path());
+        let _pingora_thread = spawn_pingora(server, cfg, CancellationToken::new());
+        wait_for_port(port, Duration::from_secs(10)).await;
+
+        let (flood, _) = spawn_writing_target(&FLOOD, TargetEnd::Hold).await;
+        let mut client = h2_client(port, cert_der).await;
+        let (mut body, mut send_stream) = h2_connect(&mut client, flood).await;
+        // Take a whole stream window without releasing it: the server can
+        // send nothing more, and the bridge's response write blocks.
+        let mut taken = 0;
+        while taken < 65_535 {
+            let chunk = tokio::time::timeout(Duration::from_secs(5), body.data())
+                .await
+                .expect("the window did not fill")
+                .expect("response ended early")
+                .expect("body error");
+            taken += chunk.len();
+        }
+        assert_eq!(conn_manager.kick_user(1), 1);
+        // An error reset: the response was cut short, not ended.
+        let reason = stream_reset(&mut send_stream, Duration::from_secs(20)).await;
+        assert_eq!(reason, Some(h2::Reason::INTERNAL_ERROR));
+        drop(body);
+
+        // Another tunnel on the same connection still works.
+        let echo = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_port = echo.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut stream, _) = echo.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            while let Ok(n) = stream.read(&mut buf).await {
+                if n == 0 || stream.write_all(&buf[..n]).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let (mut body, mut send_stream) = h2_connect(&mut client, echo_port).await;
+        send_stream
+            .send_data(
+                bytes::Bytes::from_static(&[0, 4, 0, b'p', b'i', b'n', b'g']),
+                false,
+            )
+            .expect("send ping");
+        assert_eq!(read_padded(&mut body, 4).await, b"ping");
+    }
+
     /// #3: TCP keepalive must be explicitly set so dead peers are detected
     /// in ~45s (3 × 15s) instead of the OS default (~11 minutes on Linux).
     #[test]

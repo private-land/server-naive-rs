@@ -180,22 +180,29 @@ pub async fn process_h2_request_pingora(
     // the body bridge shuttles bytes between the pingora `Session` and
     // `server_half`.
     //
-    // Cancel-safety rationale: spawn the tunnel onto a separate task and
-    // run the bridge inline.  When `process_tunnel` completes it drops
-    // `padded` (and the duplex's client_io with it), so the bridge's
-    // server-half `io_read` returns EOF on its next poll and the bridge
-    // exits cleanly.  If the bridge ends first (e.g., peer closed the H2
-    // session), dropping `server_half` causes `client_io` reads/writes to
-    // surface broken-pipe to the relay, which then ends `process_tunnel`.
-    // Either way both futures terminate on their own boundary instead of
-    // being abruptly dropped mid-await, which would have left the pingora
-    // Session in an undefined partial-write state.
+    // The tunnel runs on its own task and the bridge inline. When
+    // `process_tunnel` completes it drops `padded` (and the duplex's
+    // client_io with it), so the bridge reads what the tunnel left, then EOF,
+    // and ends the response; with the tunnel gone it no longer waits for the
+    // client's END_STREAM. If the bridge ends first (e.g., peer closed the H2
+    // session), dropping `server_half` surfaces EOF / broken pipe to the
+    // relay, which then ends `process_tunnel`.
+    //
+    // A client that stops reading would block the bridge's response write
+    // forever, so once the tunnel is gone the bridge gets the shutdown bound
+    // to finish. Past it the bridge is dropped and the stream reset: pingora
+    // only sends response data once h2 grants capacity, so nothing is half
+    // queued, and `shutdown` resets a response that has not ended.
     let buf = std::cmp::max(server.conn_config.buffer_size, BRIDGE_BUF);
     let (client_io, server_half) = tokio::io::duplex(buf);
     let padded = NaivePaddedTransport::new(client_io);
 
+    // Cancelled when the tunnel task ends, however it ends.
+    let tunnel_done = CancellationToken::new();
+    let done = tunnel_done.clone().drop_guard();
     let server_for_tunnel = Arc::clone(&server);
     let tunnel = tokio::spawn(async move {
+        let _done = done;
         process_tunnel(
             &server_for_tunnel,
             padded,
@@ -209,7 +216,17 @@ pub async fn process_h2_request_pingora(
         .await
     });
 
-    run_session_bridge(session, server_half).await;
+    let bridged = tokio::select! {
+        () = run_session_bridge(session, server_half, &tunnel_done) => true,
+        () = async {
+            tunnel_done.cancelled().await;
+            tokio::time::sleep(SHUTDOWN_TIMEOUT).await;
+        } => false,
+    };
+    if !bridged {
+        log::debug!(peer = %peer_addr, "H2-pingora stream reset: the client did not take the tunnel's end");
+        session.downstream_session.shutdown().await;
+    }
 
     match tunnel.await {
         Ok(result) => result?,

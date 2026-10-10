@@ -14,6 +14,7 @@
 use bytes::Bytes;
 use pingora::proxy::Session;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+use tokio_util::sync::CancellationToken;
 
 /// Duplex buffer: at least 64 KiB to hold one full naive-padded frame
 /// without stalling the bridge.
@@ -27,16 +28,26 @@ pub(crate) const BRIDGE_BUF: usize = 64 * 1024;
 ///   - `up_eof`  : client signalled FIN; stop polling `read_body_or_idle`.
 ///   - `down_eof`: relay closed; we sent the response-side EOS frame.
 ///
-/// Returns when both directions are EOF or the session errors.  Dropping
-/// this future before completion is safe: the duplex halves cancel cleanly
-/// and `Session` continues to be owned by the caller.
-pub async fn run_session_bridge(session: &mut Session, io: DuplexStream) {
+/// `tunnel_done` is cancelled once the relay is gone: its upload then has
+/// nowhere to go, so after the EOS the bridge no longer waits for the
+/// client's FIN.
+///
+/// Returns when both directions are EOF (or the download is, and the relay
+/// is gone) or the session errors. Dropping this future before completion
+/// is safe: the duplex halves cancel cleanly, a response write in progress
+/// has queued only what h2 granted capacity for, and `Session` continues to
+/// be owned by the caller.
+pub async fn run_session_bridge(
+    session: &mut Session,
+    io: DuplexStream,
+    tunnel_done: &CancellationToken,
+) {
     let (mut io_read, mut io_write) = tokio::io::split(io);
     let mut up_eof = false;
     let mut down_eof = false;
     let mut read_buf = vec![0u8; BRIDGE_BUF];
 
-    while !(up_eof && down_eof) {
+    while !(down_eof && (up_eof || tunnel_done.is_cancelled())) {
         tokio::select! {
             biased;
             // ── Upload: client → upstream (via duplex.write).
@@ -80,6 +91,8 @@ pub async fn run_session_bridge(session: &mut Session, io: DuplexStream) {
                     }
                 }
             }
+            // ── The relay is gone and the download done: stop waiting.
+            _ = tunnel_done.cancelled(), if down_eof => {}
         }
     }
 }
