@@ -20,6 +20,7 @@
 use anyhow::{anyhow, Result};
 use dns_cache_rs::DnsCache;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -391,42 +392,25 @@ impl UdpSide {
 
 // ── UoT relay ─────────────────────────────────────────────────────────────────
 
-/// Handle a UDP-over-TCP stream after the 200 OK has been sent.
-///
-/// `stream` is the padded H2 stream (implements `AsyncRead + AsyncWrite`).
-///
-/// Every target is routed as UDP through `server.router` (ACL rules and
-/// private-IP blocking, as for CONNECT targets), and datagrams go only to
-/// the address its route gave (`route_target`). A connect-mode target that
-/// is not routed ends the tunnel. In per-packet mode a datagram whose target
-/// cannot be decoded, routed or looked up, or whose send fails, is dropped
-/// on its own and the tunnel goes on; a stream that cannot be framed past
-/// (an unknown address type) ends it.
-///
-/// Uses `tokio::join!` so the output half always reaches `h2_writer.shutdown()`
-/// regardless of whether the relay ends naturally or is cancelled by `cancel`.
-/// This ensures the H2 write side sends a clean FIN instead of an abrupt RST.
-///
-/// `log` records the targets datagrams were actually sent to: once after a
-/// connect-mode `connect`, and per tunnel deduplicated in per-packet mode.
-pub async fn handle_uot_stream<S>(
-    mut stream: S,
+/// What an opened tunnel relays with: whether it is in connect mode, its
+/// connect-mode target (requested, and routed for I/O), and its UDP side.
+type Opened = (bool, Option<(Address, SocketAddr)>, UdpSide);
+
+/// Reads the UoT request (v2 only), routes a connect-mode target and opens
+/// the UDP side. Connect mode keeps the requested address for the log next
+/// to the routed one used for I/O.
+async fn open_tunnel<S>(
+    stream: &mut S,
     version: UotVersion,
     server: &Server,
-    user_id: UserId,
     peer_addr: SocketAddr,
-    cancel: CancellationToken,
-    log: &ConnectionLog<'_>,
-) -> Result<()>
+) -> Result<Opened>
 where
-    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    S: AsyncRead + Unpin,
 {
-    // ── Read UoT request (v2 only) ────────────────────────────────────────────
-    // Connect mode keeps the requested address for the log next to the
-    // routed one used for I/O.
     let (is_connect, fixed) = if version == UotVersion::V2 {
         let is_connect = stream.read_u8().await? != 0;
-        let target = read_socks_addr(&mut stream).await?;
+        let target = read_socks_addr(stream).await?;
         let fixed = if is_connect {
             let dest = route_target(server, &target)
                 .await
@@ -447,9 +431,62 @@ where
         log::debug!(peer = %peer_addr, "UoT v1 connection");
         (false, None)
     };
-
-    // ── Create UDP sockets ────────────────────────────────────────────────────
     let udp = UdpSide::open(fixed.as_ref().map(|(_, dest)| *dest)).await?;
+    Ok((is_connect, fixed, udp))
+}
+
+/// Handle a UDP-over-TCP stream after the 200 OK has been sent.
+///
+/// `stream` is the padded H2 stream (implements `AsyncRead + AsyncWrite`).
+///
+/// Every target is routed as UDP through `server.router` (ACL rules and
+/// private-IP blocking, as for CONNECT targets), and datagrams go only to
+/// the address its route gave (`route_target`). A connect-mode target that
+/// is not routed ends the tunnel. In per-packet mode a datagram whose target
+/// cannot be decoded, routed or looked up, or whose send fails, is dropped
+/// on its own and the tunnel goes on; a stream that cannot be framed past
+/// (an unknown address type) ends it. A zero-length datagram is relayed
+/// like any other.
+///
+/// `cancel` (a kick) comes first at every step: it ends a tunnel still
+/// opening, stops a datagram the tunnel has not begun to send, and abandons
+/// a reply the client is not reading. Like a TCP tunnel, a tunnel that
+/// relays no datagram either way for the connection idle timeout ends, and
+/// so does one whose request has not arrived within it. Once the tunnel is opened, `tokio::join!`
+/// keeps the output half alive until `h2_writer.shutdown()`, however the
+/// relay ends, so the H2 write side sends a clean FIN instead of an abrupt
+/// RST.
+///
+/// `log` records the targets datagrams were actually sent to: once after a
+/// connect-mode `connect`, and per tunnel deduplicated in per-packet mode.
+pub async fn handle_uot_stream<S>(
+    mut stream: S,
+    version: UotVersion,
+    server: &Server,
+    user_id: UserId,
+    peer_addr: SocketAddr,
+    cancel: CancellationToken,
+    log: &ConnectionLog<'_>,
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    // A client stopped inside its request, or a target still being routed,
+    // cannot hold a kicked tunnel; a kick that lands as the opening
+    // completes (or fails) ends it too, before anything is sent or logged.
+    let idle = server.conn_config.idle_timeout;
+    let opened = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => None,
+        opened = open_tunnel(&mut stream, version, server, peer_addr) => Some(opened),
+        _ = tokio::time::sleep(idle) => Some(Err(anyhow!("UoT request incomplete after the idle timeout"))),
+    };
+    let Some(opened) = opened.filter(|_| !cancel.is_cancelled()) else {
+        log::debug!(peer = %peer_addr, "UoT connection kicked");
+        let _ = tokio::time::timeout(UOT_SHUTDOWN_TIMEOUT, stream.shutdown()).await;
+        return Ok(());
+    };
+    let (is_connect, fixed, udp) = opened?;
     if let Some((target, dest)) = &fixed {
         log.target_connected("udp", target, || Some(dest.ip()));
     }
@@ -462,6 +499,18 @@ where
     let inner = CancellationToken::new();
     let cancel_a = cancel.clone();
     let inner_a = inner.clone();
+
+    // When a datagram was last relayed either way (sent to a target, or a
+    // reply written in full to the client), in ms since `started`; the
+    // watchdog ends the tunnel once that is the idle timeout ago.
+    let started = tokio::time::Instant::now();
+    let last_relayed = &AtomicU64::new(0);
+    let relayed = move || {
+        let since = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        last_relayed.store(since, Ordering::Relaxed);
+    };
+    let quiet_until =
+        move || started + Duration::from_millis(last_relayed.load(Ordering::Relaxed)) + idle;
 
     // ── Input loop: H2 → UDP ──────────────────────────────────────────────────
     let input = async move {
@@ -477,16 +526,19 @@ where
                 };
 
                 let len = h2_reader.read_u16().await? as usize;
-                if len == 0 {
-                    return Ok::<_, anyhow::Error>(());
-                }
                 h2_reader.read_exact(&mut payload_buf[..len]).await?;
                 let payload = &payload_buf[..len];
 
+                // A kick that came while the datagram was read or routed
+                // stops it; the loop then ends on the kick.
                 let sockets = match udp {
                     UdpSide::Connected(socket, _) => {
+                        if cancel_a.is_cancelled() {
+                            return Ok::<_, anyhow::Error>(());
+                        }
                         let sent = socket.send(payload).await?;
                         stats.record_upload(user_id, sent as u64);
+                        relayed();
                         return Ok(());
                     }
                     UdpSide::PerPacket(sockets) => sockets,
@@ -511,6 +563,9 @@ where
                         return Ok(());
                     }
                 };
+                if cancel_a.is_cancelled() {
+                    return Ok(());
+                }
                 let sent = match sockets.send_to(payload, dest).await {
                     Ok(sent) => sent,
                     Err(e) => {
@@ -524,6 +579,7 @@ where
                     }
                 };
                 stats.record_upload(user_id, sent as u64);
+                relayed();
                 // Only a datagram that left in full counts as a target.
                 if sent == payload.len() {
                     targets.record(log, target, dest);
@@ -532,6 +588,9 @@ where
             };
 
             tokio::select! {
+                biased;
+                _ = cancel_a.cancelled() => { inner_a.cancel(); break 'read; }
+                _ = inner_a.cancelled() => break 'read,
                 r = next => {
                     if let Err(e) = r {
                         log::debug!(peer = %peer_addr, error = %e, "UoT input ended");
@@ -539,8 +598,6 @@ where
                         break 'read;
                     }
                 }
-                _ = cancel_a.cancelled() => { inner_a.cancel(); break 'read; }
-                _ = inner_a.cancelled() => break 'read,
             }
         }
     };
@@ -552,31 +609,48 @@ where
     let output = async move {
         let mut buf = vec![0u8; 65535];
         'write: loop {
-            tokio::select! {
-                result = udp.recv(&mut buf) => {
-                    match result {
-                        Ok((n, from)) => {
-                            // write_uot_packet is awaited inside the handler; cancel
-                            // is not checked mid-write (intentional: avoids partial frames).
-                            if write_uot_packet(&mut h2_writer, from, &buf[..n], is_connect)
-                                .await
-                                .is_err()
-                            {
-                                inner_b.cancel();
-                                break 'write;
-                            }
-                            stats.record_download(user_id, n as u64);
-                        }
-                        Err(e) => {
-                            log::debug!(peer = %peer_addr, error = %e, "UoT output ended");
-                            inner_b.cancel();
-                            break 'write;
-                        }
-                    }
-                }
+            let (n, from) = tokio::select! {
+                biased;
                 _ = cancel_b.cancelled() => { inner_b.cancel(); break 'write; }
                 _ = inner_b.cancelled() => break 'write,
+                result = udp.recv(&mut buf) => match result {
+                    Ok(received) => received,
+                    Err(e) => {
+                        log::debug!(peer = %peer_addr, error = %e, "UoT output ended");
+                        inner_b.cancel();
+                        break 'write;
+                    }
+                },
+            };
+            // A client that stops reading must not hold the tunnel: a kick
+            // abandons the reply at once; when the other direction ends,
+            // the frame being written gets the shutdown bound to finish,
+            // unless a kick comes meanwhile.
+            let write = write_uot_packet(&mut h2_writer, from, &buf[..n], is_connect);
+            tokio::pin!(write);
+            let written = tokio::select! {
+                biased;
+                _ = cancel_b.cancelled() => { inner_b.cancel(); break 'write; }
+                written = &mut write => written,
+                _ = inner_b.cancelled() => {
+                    tokio::select! {
+                        biased;
+                        _ = cancel_b.cancelled() => {}
+                        finished = tokio::time::timeout(UOT_SHUTDOWN_TIMEOUT, write) => {
+                            if let Ok(Ok(())) = finished {
+                                stats.record_download(user_id, n as u64);
+                            }
+                        }
+                    }
+                    break 'write;
+                }
+            };
+            if written.is_err() {
+                inner_b.cancel();
+                break 'write;
             }
+            stats.record_download(user_id, n as u64);
+            relayed();
         }
 
         // Always shut down the write half cleanly — gives the client a proper FIN
@@ -585,7 +659,24 @@ where
         let _ = tokio::time::timeout(UOT_SHUTDOWN_TIMEOUT, h2_writer.shutdown()).await;
     };
 
-    tokio::join!(input, output);
+    let inner_w = inner.clone();
+    let watchdog = async move {
+        loop {
+            tokio::select! {
+                biased;
+                _ = inner_w.cancelled() => return,
+                _ = tokio::time::sleep_until(quiet_until()) => {}
+            }
+            // A datagram may have been relayed while this slept.
+            if quiet_until() <= tokio::time::Instant::now() {
+                log::debug!(peer = %peer_addr, "UoT idle, closing");
+                inner_w.cancel();
+                return;
+            }
+        }
+    };
+
+    tokio::join!(input, output, watchdog);
 
     if cancel.is_cancelled() {
         log::debug!(peer = %peer_addr, "UoT connection kicked");
@@ -1143,13 +1234,27 @@ mod tests {
         UdpSocket::bind(bind).await.unwrap()
     }
 
-    fn assert_untouched(sink: &UdpSocket) {
+    /// Nothing reached `sink`: a probe sent to it now is the first datagram
+    /// it holds. Loopback delivers in order, and on macOS later than the
+    /// send returns, so a datagram sent earlier would come before the probe.
+    async fn assert_untouched(sink: &UdpSocket) {
+        let addr = sink.local_addr().unwrap();
+        let bind = if addr.is_ipv4() {
+            "127.0.0.1:0"
+        } else {
+            "[::1]:0"
+        };
+        let prober = UdpSocket::bind(bind).await.unwrap();
+        prober.send_to(b"probe", addr).await.unwrap();
         let mut buf = [0u8; 64];
-        let received = sink.try_recv_from(&mut buf);
-        assert!(
-            matches!(&received, Err(e) if e.kind() == io::ErrorKind::WouldBlock),
-            "{:?} received {received:?}",
-            sink.local_addr()
+        let (n, from) = tokio::time::timeout(Duration::from_secs(5), sink.recv_from(&mut buf))
+            .await
+            .expect("the probe did not arrive")
+            .unwrap();
+        assert_eq!(
+            (&buf[..n], from),
+            (&b"probe"[..], prober.local_addr().unwrap()),
+            "{addr} received a datagram"
         );
     }
 
@@ -1485,8 +1590,8 @@ mod tests {
         .await;
         result.unwrap();
         assert!(replies.iter().all(|reply| reply.0 == Some(echo)));
-        assert_untouched(&rejected);
-        assert_untouched(&proxied);
+        assert_untouched(&rejected).await;
+        assert_untouched(&proxied).await;
         assert_eq!(router.routed(), 3);
         assert_eq!(stats.upload.load(Ordering::Relaxed), 3);
         drop(guard);
@@ -1546,8 +1651,8 @@ mod tests {
         .await;
         result.unwrap();
         assert_eq!(replies, [(Some(echo), b"public".to_vec())]);
-        assert_untouched(&private4);
-        assert_untouched(&private6);
+        assert_untouched(&private4).await;
+        assert_untouched(&private6).await;
         assert_eq!(stats.upload.load(Ordering::Relaxed), 6);
     }
 
@@ -1588,7 +1693,7 @@ mod tests {
             let error = result.expect_err(name).to_string();
             assert!(error.contains(reason), "{name}: {error}");
             assert!(replies.is_empty());
-            assert_untouched(&target);
+            assert_untouched(&target).await;
             drop(guard);
             let text = output.text();
             assert!(event_lines(&text).is_empty(), "{name}: {text}");
@@ -1685,5 +1790,418 @@ mod tests {
         let (result, rest) = run_uot(&open_server(), &log, client, stream).await;
         result.unwrap();
         assert!(rest.is_empty(), "unexpected reply: {rest:?}");
+    }
+
+    // ── Cancellation and zero-length datagrams ───────────────────────────────
+
+    /// Never answers a route.
+    struct HangingRouter;
+
+    #[async_trait::async_trait]
+    impl OutboundRouter for HangingRouter {
+        async fn route(&self, addr: &Address) -> OutboundType {
+            panic!("UoT routed {addr} as TCP");
+        }
+
+        async fn route_udp(&self, _addr: &Address) -> OutboundType {
+            std::future::pending().await
+        }
+    }
+
+    /// Routes every target direct, kicking the tunnel while it routes
+    /// `kick` (and then rejecting it, if `reject`).
+    struct KickOnRoute {
+        cancel: CancellationToken,
+        kick: Option<Address>,
+        reject: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl OutboundRouter for KickOnRoute {
+        async fn route(&self, addr: &Address) -> OutboundType {
+            panic!("UoT routed {addr} as TCP");
+        }
+
+        async fn route_udp(&self, addr: &Address) -> OutboundType {
+            if self.kick.as_ref() == Some(addr) {
+                self.cancel.cancel();
+                if self.reject {
+                    return OutboundType::Reject;
+                }
+            }
+            direct()
+        }
+    }
+
+    /// Runs one v2 tunnel for user 42 on `server` with `cancel`, against
+    /// `client`; both must end within `limit`.
+    async fn run_cancellable<T>(
+        server: &Server,
+        cancel: CancellationToken,
+        client: impl std::future::Future<Output = T>,
+        stream: DuplexStream,
+        limit: Duration,
+    ) -> (Result<()>, T) {
+        let log = ConnectionLog::new(None, 42, 7, PEER.parse().unwrap(), "h2");
+        let tunnel = handle_uot_stream(
+            stream,
+            UotVersion::V2,
+            server,
+            42,
+            PEER.parse().unwrap(),
+            cancel,
+            &log,
+        );
+        tokio::time::timeout(limit, async { tokio::join!(tunnel, client) })
+            .await
+            .expect("UoT tunnel did not end")
+    }
+
+    /// A kick ends a tunnel still opening: one whose client stopped inside
+    /// the request, or whose connect-mode target is still being routed. The
+    /// client then reads the tunnel's end.
+    #[tokio::test]
+    async fn uot_kick_ends_a_tunnel_still_opening() {
+        let target = address("[::1]:9".parse().unwrap());
+        let cases: [(&str, Server, Vec<u8>); 2] = [
+            ("unfinished request", open_server(), vec![0x01]),
+            (
+                "target being routed",
+                test_server(Arc::new(HangingRouter), DnsCache::new(), Arc::default()),
+                v2_request(true, &target),
+            ),
+        ];
+        for (name, server, request) in cases {
+            let cancel = CancellationToken::new();
+            let (mut client, stream) = tokio::io::duplex(1024);
+            let kick = cancel.clone();
+            let client = async move {
+                client.write_all(&request).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                kick.cancel();
+                let mut rest = Vec::new();
+                client.read_to_end(&mut rest).await.unwrap();
+                rest
+            };
+            let (result, rest) =
+                run_cancellable(&server, cancel, client, stream, Duration::from_secs(5)).await;
+            result.unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert!(rest.is_empty(), "{name}: {rest:?}");
+        }
+    }
+
+    /// Once the tunnel is kicked, no datagram goes out: not one routed as
+    /// the kick lands (the router kicks while routing it, on a socket an
+    /// echo round trip has made ready, so its send would complete at once),
+    /// nor one the client sends along with the kick. In connect mode a kick
+    /// while the target is routed ends the tunnel before it opens.
+    #[tokio::test]
+    async fn uot_kick_stops_datagrams_not_yet_sent() {
+        let echo = spawn_udp_echo("[::1]:0").await;
+        let sink = udp_sink("[::1]:0").await;
+        let target = address(sink.local_addr().unwrap());
+        for kick_while_routing in [true, false] {
+            let cancel = CancellationToken::new();
+            let router = Arc::new(KickOnRoute {
+                cancel: cancel.clone(),
+                kick: kick_while_routing.then(|| target.clone()),
+                reject: false,
+            });
+            let server = test_server(router, DnsCache::new(), Arc::default());
+            let (mut client, stream) = tokio::io::duplex(1024);
+            let (kick, target) = (cancel.clone(), target.clone());
+            let client = async move {
+                let warm = datagram(Some(&address(echo)), b"warm");
+                let request = [v2_request(false, &target), warm].concat();
+                client.write_all(&request).await.unwrap();
+                let reply = read_reply(&mut client, false).await;
+                assert_eq!(reply, (Some(echo), b"warm".to_vec()));
+                client
+                    .write_all(&datagram(Some(&target), b"late"))
+                    .await
+                    .unwrap();
+                if !kick_while_routing {
+                    kick.cancel();
+                }
+                let mut rest = Vec::new();
+                client.read_to_end(&mut rest).await.unwrap();
+                rest
+            };
+            let (result, rest) =
+                run_cancellable(&server, cancel, client, stream, Duration::from_secs(5)).await;
+            result.unwrap();
+            assert!(
+                rest.is_empty(),
+                "kick_while_routing={kick_while_routing}: {rest:?}"
+            );
+            assert_untouched(&sink).await;
+        }
+
+        let cancel = CancellationToken::new();
+        let router = Arc::new(KickOnRoute {
+            cancel: cancel.clone(),
+            kick: Some(target.clone()),
+            reject: false,
+        });
+        let server = test_server(router, DnsCache::new(), Arc::default());
+        let (mut client, stream) = tokio::io::duplex(1024);
+        let request = [v2_request(true, &target), datagram(None, b"late")].concat();
+        let client = async move {
+            client.write_all(&request).await.unwrap();
+            let mut rest = Vec::new();
+            client.read_to_end(&mut rest).await.unwrap();
+            rest
+        };
+        let (result, rest) =
+            run_cancellable(&server, cancel, client, stream, Duration::from_secs(5)).await;
+        result.unwrap();
+        assert!(rest.is_empty(), "connect mode: {rest:?}");
+        assert_untouched(&sink).await;
+    }
+
+    /// A kick that lands as the opening fails (the router kicks, then
+    /// rejects the target) is a kick: the tunnel ends without error, and
+    /// its stream is shut down within the bound.
+    #[tokio::test]
+    async fn uot_kick_wins_over_an_opening_that_fails() {
+        let target = address("[::1]:9".parse().unwrap());
+        let cancel = CancellationToken::new();
+        let router = Arc::new(KickOnRoute {
+            cancel: cancel.clone(),
+            kick: Some(target.clone()),
+            reject: true,
+        });
+        let server = test_server(router, DnsCache::new(), Arc::default());
+        let shutdown_called = Arc::new(AtomicBool::new(false));
+        let (mut client, stream) = tokio::io::duplex(1024);
+        client.write_all(&v2_request(true, &target)).await.unwrap();
+        let stream = ShutdownTracker {
+            inner: stream,
+            shutdown_called: shutdown_called.clone(),
+        };
+        let log = ConnectionLog::new(None, 42, 7, PEER.parse().unwrap(), "h2");
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            handle_uot_stream(
+                stream,
+                UotVersion::V2,
+                &server,
+                42,
+                PEER.parse().unwrap(),
+                cancel,
+                &log,
+            ),
+        )
+        .await
+        .expect("UoT tunnel did not end")
+        .unwrap();
+        assert!(shutdown_called.load(Ordering::SeqCst));
+    }
+
+    /// Answers each datagram with 64 datagrams of 1000 bytes, and signals
+    /// once it has.
+    async fn spawn_udp_flood() -> (SocketAddr, Arc<tokio::sync::Notify>) {
+        let socket = UdpSocket::bind("[::1]:0").await.unwrap();
+        let addr = socket.local_addr().unwrap();
+        let flooded = Arc::new(tokio::sync::Notify::new());
+        let signal = flooded.clone();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            while let Ok((_, from)) = socket.recv_from(&mut buf).await {
+                for _ in 0..64 {
+                    let _ = socket.send_to(&[0u8; 1000], from).await;
+                }
+                signal.notify_one();
+            }
+        });
+        (addr, flooded)
+    }
+
+    /// How the client of a blocked reply write ends its tunnel.
+    #[derive(Clone, Copy, Debug)]
+    enum End {
+        /// Kicked, never reading.
+        Kick,
+        /// Closes its sending side, never reading.
+        HalfClose,
+        /// Closes its sending side, then reads within the grace period.
+        HalfCloseThenRead,
+        /// Closes its sending side, then is kicked within the grace period.
+        HalfCloseThenKick,
+    }
+
+    /// A client that stops reading replies cannot hold the tunnel. The
+    /// first reply (1021 bytes framed) blocks on a 256-byte stream. A kick
+    /// abandons it at once; closing the sending side gives it up to the
+    /// shutdown bound to finish (completing and counting it if the client
+    /// reads meanwhile), unless a kick comes first.
+    #[tokio::test]
+    async fn uot_blocked_reply_write_yields_to_the_tunnel_end() {
+        let frame = 1 + 16 + 2 + 2 + 1000;
+        for end in [
+            End::Kick,
+            End::HalfClose,
+            End::HalfCloseThenRead,
+            End::HalfCloseThenKick,
+        ] {
+            let (flood, flooded) = spawn_udp_flood().await;
+            let flood = address(flood);
+            let stats = Arc::new(Traffic::default());
+            let dns = DnsCache::new();
+            let router = Arc::new(DirectRouter::with_cache(false, dns.clone()));
+            let server = test_server(router, dns, stats.clone());
+            let cancel = CancellationToken::new();
+            let (mut client, stream) = tokio::io::duplex(256);
+            let request = [v2_request(false, &flood), datagram(Some(&flood), b"go")].concat();
+            let ender = cancel.clone();
+            let client = async move {
+                client.write_all(&request).await.unwrap();
+                // The replies are out: the first one's write is now blocked.
+                flooded.notified().await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                let mut ended = tokio::time::Instant::now();
+                match end {
+                    End::Kick => ender.cancel(),
+                    _ => client.shutdown().await.unwrap(),
+                }
+                let mut received = Vec::new();
+                match end {
+                    End::HalfCloseThenRead => {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        client.read_to_end(&mut received).await.unwrap();
+                    }
+                    End::HalfCloseThenKick => {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        ended = tokio::time::Instant::now();
+                        ender.cancel();
+                    }
+                    End::Kick | End::HalfClose => {}
+                }
+                (ended, received, client)
+            };
+            let (result, (ended, received, _client)) =
+                run_cancellable(&server, cancel, client, stream, UOT_SHUTDOWN_TIMEOUT * 3).await;
+            result.unwrap();
+            let took = ended.elapsed();
+            let download = stats.download.load(Ordering::Relaxed);
+            match end {
+                End::Kick | End::HalfCloseThenKick => {
+                    assert!(took < Duration::from_secs(1), "{end:?} took {took:?}");
+                    assert_eq!(download, 0, "{end:?}");
+                }
+                End::HalfClose => {
+                    let grace = UOT_SHUTDOWN_TIMEOUT - Duration::from_millis(500);
+                    assert!(took >= grace, "{end:?} gave up after {took:?}");
+                    assert!(took < UOT_SHUTDOWN_TIMEOUT * 2, "{end:?} took {took:?}");
+                    assert_eq!(download, 0, "{end:?}");
+                }
+                End::HalfCloseThenRead => {
+                    assert_eq!(received.len(), frame, "{end:?}");
+                    assert_eq!(download, 1000, "{end:?}");
+                }
+            }
+        }
+    }
+
+    /// A zero-length datagram is a datagram: it is sent, and its (empty)
+    /// reply comes back, in both modes.
+    #[tokio::test]
+    async fn uot_relays_zero_length_datagrams() {
+        let echo = spawn_udp_echo("[::1]:0").await;
+        let log = ConnectionLog::new(None, 42, 7, PEER.parse().unwrap(), "h2");
+        for is_connect in [false, true] {
+            let to = (!is_connect).then_some(address(echo));
+            let datagrams = vec![datagram(to.as_ref(), b""), datagram(to.as_ref(), b"x")];
+            let (client, stream) = tokio::io::duplex(64 * 1024);
+            let request = v2_request(is_connect, &address(echo));
+            let (result, replies) = run_uot(
+                &open_server(),
+                &log,
+                uot_client(client, request, datagrams, 2, is_connect),
+                stream,
+            )
+            .await;
+            result.unwrap();
+            let from = (!is_connect).then_some(echo);
+            assert_eq!(
+                replies,
+                [(from, Vec::new()), (from, b"x".to_vec())],
+                "connect={is_connect}"
+            );
+        }
+    }
+
+    // ── Idle timeout ─────────────────────────────────────────────────────────
+
+    /// A tunnel that relays nothing either way for the idle timeout ends,
+    /// as a TCP tunnel does; one still opening too (its client stopped
+    /// inside the request). Datagrams going both ways keep it open.
+    #[tokio::test]
+    async fn uot_idle_tunnel_ends() {
+        let idle = Duration::from_millis(300);
+        let echo = spawn_udp_echo("[::1]:0").await;
+        for is_connect in [false, true] {
+            let mut server = open_server();
+            server.conn_config.idle_timeout = idle;
+            let to = (!is_connect).then_some(address(echo));
+            let (mut client, stream) = tokio::io::duplex(64 * 1024);
+            let request = v2_request(is_connect, &address(echo));
+            let client = async move {
+                client.write_all(&request).await.unwrap();
+                // Busy for over two idle timeouts: one datagram every third
+                // of one.
+                for i in 0..9 {
+                    if i > 0 {
+                        tokio::time::sleep(idle / 3).await;
+                    }
+                    client
+                        .write_all(&datagram(to.as_ref(), b"x"))
+                        .await
+                        .unwrap();
+                    read_reply(&mut client, is_connect).await;
+                }
+                // Then silent, with the stream left open.
+                let quiet = tokio::time::Instant::now();
+                let mut rest = Vec::new();
+                client.read_to_end(&mut rest).await.unwrap();
+                (quiet.elapsed(), rest)
+            };
+            let (result, (quiet, rest)) = run_cancellable(
+                &server,
+                CancellationToken::new(),
+                client,
+                stream,
+                Duration::from_secs(10),
+            )
+            .await;
+            result.unwrap();
+            assert!(rest.is_empty(), "connect={is_connect}: {rest:?}");
+            assert!(
+                quiet >= idle - Duration::from_millis(100) && quiet < idle * 5,
+                "connect={is_connect}: closed {quiet:?} after the last datagram"
+            );
+        }
+
+        let mut server = open_server();
+        server.conn_config.idle_timeout = idle;
+        let (mut client, stream) = tokio::io::duplex(1024);
+        let client = async move {
+            client.write_all(&[0x00, 0x04]).await.unwrap();
+            let mut rest = Vec::new();
+            client.read_to_end(&mut rest).await.unwrap();
+            rest
+        };
+        let started = std::time::Instant::now();
+        let (result, rest) = run_cancellable(
+            &server,
+            CancellationToken::new(),
+            client,
+            stream,
+            Duration::from_secs(10),
+        )
+        .await;
+        assert!(result.is_err(), "an unfinished request is an error");
+        assert!(rest.is_empty(), "{rest:?}");
+        assert!(started.elapsed() < idle * 5, "took {:?}", started.elapsed());
     }
 }
