@@ -19,15 +19,18 @@
 
 use anyhow::{anyhow, Result};
 use dns_cache_rs::DnsCache;
-use std::net::SocketAddr;
-use std::sync::Arc;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::OnceLock;
+use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::UdpSocket;
+use tokio::sync::Notify;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::connection_log::{ConnectionLog, UdpTargetLog};
-use crate::core::hooks::StatsCollector;
-use crate::core::{Address, UserId};
+use crate::core::hooks::OutboundType;
+use crate::core::{Address, Server, UserId};
 use crate::logger::log;
 
 /// Matches the shutdown timeout used in the TCP relay path.
@@ -92,29 +95,33 @@ async fn read_socks_addr<R: AsyncRead + Unpin>(r: &mut R) -> Result<Address> {
 /// Reads an `AddrParser`-encoded address+port (per-packet addressing).
 ///
 /// Type bytes: 0x00=IPv4  0x01=IPv6  0x02=FQDN, kept as in `read_socks_addr`.
-async fn read_addr_parser<R: AsyncRead + Unpin>(r: &mut R) -> Result<Address> {
+/// Every known type is read to its end, port included, so a name that is not
+/// UTF-8 is that datagram's own error (the inner one): the caller reads past
+/// its payload and drops it. The outer error ends the stream: an unknown type
+/// (no length to skip by), or the stream ending inside the address.
+async fn read_addr_parser<R: AsyncRead + Unpin>(r: &mut R) -> Result<Result<Address>> {
     let ty = r.read_u8().await?;
     match ty {
         0x00 => {
             let mut ip = [0u8; 4];
             r.read_exact(&mut ip).await?;
             let port = r.read_u16().await?;
-            Ok(Address::IPv4(ip, port))
+            Ok(Ok(Address::IPv4(ip, port)))
         }
         0x01 => {
             let mut ip = [0u8; 16];
             r.read_exact(&mut ip).await?;
             let port = r.read_u16().await?;
-            Ok(Address::IPv6(ip, port))
+            Ok(Ok(Address::IPv6(ip, port)))
         }
         0x02 => {
             let len = r.read_u8().await? as usize;
             let mut domain = vec![0u8; len];
             r.read_exact(&mut domain).await?;
             let port = r.read_u16().await?;
-            let domain =
-                String::from_utf8(domain).map_err(|_| anyhow!("invalid FQDN in UoT packet"))?;
-            Ok(Address::Domain(domain, port))
+            Ok(String::from_utf8(domain)
+                .map(|domain| Address::Domain(domain, port))
+                .map_err(|_| anyhow!("invalid FQDN in UoT packet")))
         }
         other => Err(anyhow!("unknown AddrParser type: {:#x}", other)),
     }
@@ -168,11 +175,233 @@ async fn resolve_target(dns: &DnsCache, target: &Address) -> Result<SocketAddr> 
     }
 }
 
+// ── Routing ───────────────────────────────────────────────────────────────────
+
+/// Why the datagrams for a target are not sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UdpDrop {
+    Rejected,
+    /// UDP through a proxy outbound is not supported.
+    Proxied,
+    LookupFailed,
+}
+
+impl UdpDrop {
+    fn reason(self) -> &'static str {
+        match self {
+            UdpDrop::Rejected => "rejected by the router",
+            UdpDrop::Proxied => "routed to a proxy, which UDP cannot use",
+            UdpDrop::LookupFailed => "lookup failed",
+        }
+    }
+}
+
+/// Routes `target` as UDP, like a CONNECT target (ACL rules for UDP,
+/// private-IP blocking), and returns the address to send to: an address the
+/// router resolved, and so checked; else the target's own IP (an IP target
+/// the router checked); else a lookup, which only happens when the router
+/// left a name unresolved, i.e. private-IP blocking is off. An IPv4-mapped
+/// address is sent as the IPv4 address it carries.
+///
+/// A custom direct outbound's dialing options (bind, mode, TCP options) are
+/// not applied to UDP.
+async fn route_target(server: &Server, target: &Address) -> Result<SocketAddr, UdpDrop> {
+    let resolved = match server.router.route_udp(target).await {
+        OutboundType::Direct { resolved, .. } => resolved,
+        OutboundType::Proxy(_) => return Err(UdpDrop::Proxied),
+        OutboundType::Reject => return Err(UdpDrop::Rejected),
+    };
+    let dest = match resolved.as_deref().and_then(<[_]>::first) {
+        Some(ip) => SocketAddr::new(*ip, target.port()),
+        None => match resolve_target(&server.dns_cache, target).await {
+            Ok(dest) => dest,
+            Err(e) => {
+                log::debug!(target = %target, error = %e, "UoT target lookup failed");
+                return Err(UdpDrop::LookupFailed);
+            }
+        },
+    };
+    Ok(SocketAddr::new(dest.ip().to_canonical(), dest.port()))
+}
+
+const UDP_ROUTE_CACHE_CAPACITY: usize = 32;
+const UDP_ROUTE_CACHE_TTL: Duration = Duration::from_secs(30);
+
+/// Per-tunnel routes of per-packet mode: every target a datagram names is
+/// routed (`route_target`); a small cache keeps repeated targets off the
+/// router and DNS. A drop is kept like a route, so a rejected or unresolvable
+/// target is not routed again for every datagram.
+#[derive(Default)]
+struct UdpRoutes {
+    entries: Vec<UdpRouteEntry>,
+}
+
+struct UdpRouteEntry {
+    target: Address,
+    route: Result<SocketAddr, UdpDrop>,
+    /// When the route completed.
+    at: Instant,
+}
+
+impl UdpRoutes {
+    /// Where a datagram for `target` goes. An entry lasts a TTL after its
+    /// route completed, however long the route took.
+    async fn route(&mut self, server: &Server, target: &Address) -> Result<SocketAddr, UdpDrop> {
+        let asked = Instant::now();
+        if let Some(entry) = self.entries.iter().find(|entry| {
+            entry.target == *target && asked.duration_since(entry.at) < UDP_ROUTE_CACHE_TTL
+        }) {
+            return entry.route;
+        }
+        let route = route_target(server, target).await;
+        let now = Instant::now();
+        self.entries.retain(|entry| {
+            entry.target != *target && now.duration_since(entry.at) < UDP_ROUTE_CACHE_TTL
+        });
+        if self.entries.len() >= UDP_ROUTE_CACHE_CAPACITY {
+            let oldest = (0..self.entries.len())
+                .min_by_key(|&index| self.entries[index].at)
+                .expect("the cache is full");
+            self.entries.swap_remove(oldest);
+        }
+        self.entries.push(UdpRouteEntry {
+            target: target.clone(),
+            route,
+            at: now,
+        });
+        route
+    }
+}
+
+// ── UDP sockets ───────────────────────────────────────────────────────────────
+
+/// The UDP sockets of a per-packet tunnel, one per address family: a datagram
+/// leaves from a socket of its destination's family (macOS refuses IPv4
+/// destinations on an IPv6 socket, and so does a host with `bindv6only`). The
+/// IPv4 socket is bound when the tunnel opens; the IPv6 one (IPv6 only) for
+/// the first IPv6 destination, so a tunnel that names none holds one socket.
+/// Replies from both are relayed.
+struct UdpSockets {
+    v4: UdpSocket,
+    v6: OnceLock<UdpSocket>,
+    /// Signalled once `v6` is bound, for a receiver waiting on `v4` alone.
+    v6_bound: Notify,
+}
+
+impl UdpSockets {
+    async fn bind() -> std::io::Result<Self> {
+        Ok(Self {
+            v4: UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await?,
+            v6: OnceLock::new(),
+            v6_bound: Notify::new(),
+        })
+    }
+
+    /// The socket for a datagram to `dest`, binding the IPv6 one on first
+    /// use. A failed bind fails only this datagram.
+    fn socket_for(&self, dest: &SocketAddr) -> std::io::Result<&UdpSocket> {
+        if dest.is_ipv4() {
+            return Ok(&self.v4);
+        }
+        if let Some(v6) = self.v6.get() {
+            return Ok(v6);
+        }
+        let socket = socket2::Socket::new(
+            socket2::Domain::IPV6,
+            socket2::Type::DGRAM,
+            Some(socket2::Protocol::UDP),
+        )?;
+        socket.set_only_v6(true)?;
+        socket.set_nonblocking(true)?;
+        socket.bind(&SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)).into())?;
+        // Only this path sets `v6`, and it does not wait in between.
+        let _ = self.v6.set(UdpSocket::from_std(socket.into())?);
+        self.v6_bound.notify_one();
+        Ok(self.v6.get().expect("just bound"))
+    }
+
+    async fn send_to(&self, payload: &[u8], dest: SocketAddr) -> std::io::Result<usize> {
+        self.socket_for(&dest)?.send_to(payload, dest).await
+    }
+
+    /// The next datagram from either socket, and its source.
+    async fn recv_from(&self, buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
+        loop {
+            let socket = tokio::select! {
+                ready = self.v4.readable() => {
+                    ready?;
+                    &self.v4
+                }
+                ready = self.v6_readable() => match ready? {
+                    Some(v6) => v6,
+                    // Bound just now: wait on it too.
+                    None => continue,
+                },
+            };
+            match socket.try_recv_from(buf) {
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                received => return received,
+            }
+        }
+    }
+
+    /// Waits until the IPv6 socket may have a datagram; while there is no
+    /// IPv6 socket, until one is bound (`None`).
+    async fn v6_readable(&self) -> std::io::Result<Option<&UdpSocket>> {
+        match self.v6.get() {
+            Some(v6) => v6.readable().await.map(|()| Some(v6)),
+            None => {
+                self.v6_bound.notified().await;
+                Ok(None)
+            }
+        }
+    }
+}
+
+/// The UDP side of a tunnel.
+enum UdpSide {
+    /// Connect mode: a socket of the destination's family, connected to it.
+    Connected(UdpSocket, SocketAddr),
+    PerPacket(UdpSockets),
+}
+
+impl UdpSide {
+    async fn open(connect_to: Option<SocketAddr>) -> std::io::Result<Self> {
+        let Some(dest) = connect_to else {
+            return Ok(UdpSide::PerPacket(UdpSockets::bind().await?));
+        };
+        let bind = if dest.is_ipv4() {
+            SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
+        } else {
+            SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
+        };
+        let socket = UdpSocket::bind(bind).await?;
+        socket.connect(dest).await?;
+        Ok(UdpSide::Connected(socket, dest))
+    }
+
+    /// The next datagram and its source (in connect mode, the destination).
+    async fn recv(&self, buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
+        match self {
+            UdpSide::Connected(socket, dest) => Ok((socket.recv(buf).await?, *dest)),
+            UdpSide::PerPacket(sockets) => sockets.recv_from(buf).await,
+        }
+    }
+}
+
 // ── UoT relay ─────────────────────────────────────────────────────────────────
 
 /// Handle a UDP-over-TCP stream after the 200 OK has been sent.
 ///
 /// `stream` is the padded H2 stream (implements `AsyncRead + AsyncWrite`).
+///
+/// Every target is routed as UDP through `server.router` (ACL rules and
+/// private-IP blocking, as for CONNECT targets), and datagrams go only to
+/// the address its route gave (`route_target`). A connect-mode target that
+/// is not routed ends the tunnel. In per-packet mode a datagram whose target
+/// cannot be decoded, routed or looked up, or whose send fails, is dropped
+/// on its own and the tunnel goes on; a stream that cannot be framed past
+/// (an unknown address type) ends it.
 ///
 /// Uses `tokio::join!` so the output half always reaches `h2_writer.shutdown()`
 /// regardless of whether the relay ends naturally or is cancelled by `cancel`.
@@ -180,12 +409,10 @@ async fn resolve_target(dns: &DnsCache, target: &Address) -> Result<SocketAddr> 
 ///
 /// `log` records the targets datagrams were actually sent to: once after a
 /// connect-mode `connect`, and per tunnel deduplicated in per-packet mode.
-#[allow(clippy::too_many_arguments)]
 pub async fn handle_uot_stream<S>(
     mut stream: S,
     version: UotVersion,
-    dns: DnsCache,
-    stats: Arc<dyn StatsCollector>,
+    server: &Server,
     user_id: UserId,
     peer_addr: SocketAddr,
     cancel: CancellationToken,
@@ -196,12 +423,14 @@ where
 {
     // ── Read UoT request (v2 only) ────────────────────────────────────────────
     // Connect mode keeps the requested address for the log next to the
-    // resolved one used for I/O.
+    // routed one used for I/O.
     let (is_connect, fixed) = if version == UotVersion::V2 {
         let is_connect = stream.read_u8().await? != 0;
         let target = read_socks_addr(&mut stream).await?;
         let fixed = if is_connect {
-            let dest = resolve_target(&dns, &target).await?;
+            let dest = route_target(server, &target)
+                .await
+                .map_err(|drop| anyhow!("UoT target {target} {}", drop.reason()))?;
             Some((target, dest))
         } else {
             None
@@ -219,25 +448,15 @@ where
         (false, None)
     };
 
-    // ── Create UDP socket ─────────────────────────────────────────────────────
-    // Bind dual-stack so we can send to both IPv4 and IPv6 destinations.
-    let udp = Arc::new(match UdpSocket::bind("[::]:0").await {
-        Ok(s) => s,
-        Err(_) => UdpSocket::bind("0.0.0.0:0").await?,
-    });
-
+    // ── Create UDP sockets ────────────────────────────────────────────────────
+    let udp = UdpSide::open(fixed.as_ref().map(|(_, dest)| *dest)).await?;
     if let Some((target, dest)) = &fixed {
-        udp.connect(*dest).await?;
         log.target_connected("udp", target, || Some(dest.ip()));
     }
 
     let (mut h2_reader, mut h2_writer) = tokio::io::split(stream);
-
-    let udp_send = Arc::clone(&udp);
-    let udp_recv = Arc::clone(&udp);
-    let stats_in = Arc::clone(&stats);
-    let stats_out = Arc::clone(&stats);
-    let dns2 = dns.clone();
+    let udp = &udp;
+    let stats = &server.stats;
 
     // When either direction ends (error or cancel), signal the other to stop.
     let inner = CancellationToken::new();
@@ -248,14 +467,13 @@ where
     let input = async move {
         let mut payload_buf = vec![0u8; 65535];
         let mut targets = UdpTargetLog::default();
+        let mut routes = UdpRoutes::default();
         'read: loop {
             let next = async {
-                let destination: Option<(Address, SocketAddr)> = if is_connect {
+                let target = if is_connect {
                     None // connected socket; dest is implicit
                 } else {
-                    let target = read_addr_parser(&mut h2_reader).await?;
-                    let dest = resolve_target(&dns2, &target).await?;
-                    Some((target, dest))
+                    Some(read_addr_parser(&mut h2_reader).await?)
                 };
 
                 let len = h2_reader.read_u16().await? as usize;
@@ -265,16 +483,50 @@ where
                 h2_reader.read_exact(&mut payload_buf[..len]).await?;
                 let payload = &payload_buf[..len];
 
-                let sent = match &destination {
-                    None => udp_send.send(payload).await?,
-                    Some((_, dest)) => udp_send.send_to(payload, *dest).await?,
-                };
-                stats_in.record_upload(user_id, sent as u64);
-                // Only a datagram that left in full counts as a target.
-                if let Some((target, dest)) = destination {
-                    if sent == payload.len() {
-                        targets.record(log, target, dest);
+                let sockets = match udp {
+                    UdpSide::Connected(socket, _) => {
+                        let sent = socket.send(payload).await?;
+                        stats.record_upload(user_id, sent as u64);
+                        return Ok(());
                     }
+                    UdpSide::PerPacket(sockets) => sockets,
+                };
+                // Per-packet mode: a datagram that cannot go is dropped alone.
+                let target = match target.expect("per-packet mode reads a target") {
+                    Ok(target) => target,
+                    Err(e) => {
+                        log::debug!(peer = %peer_addr, error = %e, "UoT datagram dropped");
+                        return Ok(());
+                    }
+                };
+                let dest = match routes.route(server, &target).await {
+                    Ok(dest) => dest,
+                    Err(drop) => {
+                        log::debug!(
+                            peer = %peer_addr,
+                            target = %target,
+                            reason = drop.reason(),
+                            "UoT datagram dropped"
+                        );
+                        return Ok(());
+                    }
+                };
+                let sent = match sockets.send_to(payload, dest).await {
+                    Ok(sent) => sent,
+                    Err(e) => {
+                        log::debug!(
+                            peer = %peer_addr,
+                            target = %target,
+                            error = %e,
+                            "UoT datagram dropped: send failed"
+                        );
+                        return Ok(());
+                    }
+                };
+                stats.record_upload(user_id, sent as u64);
+                // Only a datagram that left in full counts as a target.
+                if sent == payload.len() {
+                    targets.record(log, target, dest);
                 }
                 Ok(())
             };
@@ -301,7 +553,7 @@ where
         let mut buf = vec![0u8; 65535];
         'write: loop {
             tokio::select! {
-                result = udp_recv.recv_from(&mut buf) => {
+                result = udp.recv(&mut buf) => {
                     match result {
                         Ok((n, from)) => {
                             // write_uot_packet is awaited inside the handler; cancel
@@ -313,7 +565,7 @@ where
                                 inner_b.cancel();
                                 break 'write;
                             }
-                            stats_out.record_download(user_id, n as u64);
+                            stats.record_download(user_id, n as u64);
                         }
                         Err(e) => {
                             log::debug!(peer = %peer_addr, error = %e, "UoT output ended");
@@ -347,9 +599,12 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::ConnConfig;
+    use crate::core::hooks::{DirectRouter, OutboundRouter, StatsCollector};
     use std::io;
     use std::pin::Pin;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+    use std::sync::Arc;
     use std::task::{Context, Poll};
     use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
@@ -390,11 +645,153 @@ mod tests {
 
     impl<T: Unpin> Unpin for ShutdownTracker<T> {}
 
-    struct NoopStats;
-    impl StatsCollector for NoopStats {
+    /// The bytes recorded for user 42's tunnels.
+    #[derive(Default)]
+    struct Traffic {
+        upload: AtomicU64,
+        download: AtomicU64,
+    }
+
+    impl StatsCollector for Traffic {
         fn record_request(&self, _: UserId) {}
-        fn record_upload(&self, _: UserId, _: u64) {}
-        fn record_download(&self, _: UserId, _: u64) {}
+        fn record_upload(&self, _: UserId, bytes: u64) {
+            self.upload.fetch_add(bytes, Ordering::Relaxed);
+        }
+        fn record_download(&self, _: UserId, bytes: u64) {
+            self.download.fetch_add(bytes, Ordering::Relaxed);
+        }
+    }
+
+    /// The relay never authenticates.
+    struct NoAuth;
+    impl crate::core::hooks::Authenticator for NoAuth {
+        fn authenticate(&self, _: &str) -> Option<UserId> {
+            None
+        }
+    }
+
+    fn test_server(router: Arc<dyn OutboundRouter>, dns: DnsCache, stats: Arc<Traffic>) -> Server {
+        Server::builder()
+            .authenticator(Arc::new(NoAuth))
+            .stats(stats)
+            .router(router)
+            .conn_config(ConnConfig {
+                idle_timeout: Duration::from_secs(5),
+                uplink_only_timeout: Duration::from_secs(1),
+                downlink_only_timeout: Duration::from_secs(1),
+                connect_timeout: Duration::from_secs(2),
+                request_timeout: Duration::from_secs(5),
+                tls_handshake_timeout: Duration::from_secs(10),
+                buffer_size: 32 * 1024,
+                tcp_backlog: 1024,
+                tcp_nodelay: true,
+                max_connections: 1024,
+            })
+            .dns_cache(dns)
+            .build()
+    }
+
+    /// Routes every target direct, private ones included.
+    fn open_server() -> Server {
+        let dns = DnsCache::new();
+        let router = Arc::new(DirectRouter::with_cache(false, dns.clone()));
+        test_server(router, dns, Arc::default())
+    }
+
+    /// A DNS cache that answers only `answers`; every other lookup fails.
+    fn mock_dns(answers: &[(&str, std::net::IpAddr)]) -> DnsCache {
+        let resolver = dns_cache_rs::MockResolver::new();
+        for (name, ip) in answers {
+            resolver.set(name, Ok(vec![*ip]));
+        }
+        DnsCache::builder()
+            .resolver_arc(Arc::new(resolver))
+            .build()
+            .expect("DnsCache build")
+    }
+
+    fn http_proxy() -> OutboundType {
+        let http = crate::acl::Http::new("127.0.0.1:1".to_string());
+        OutboundType::Proxy(Arc::new(crate::acl::OutboundHandler::Http(Arc::new(http))))
+    }
+
+    fn direct() -> OutboundType {
+        OutboundType::Direct {
+            resolved: None,
+            dialer: None,
+        }
+    }
+
+    /// Routes UDP by port: `reject`'s targets are rejected, `proxy`'s go to a
+    /// proxy, the rest direct; counts the routes. UoT never routes as TCP.
+    struct PortRouter {
+        reject: u16,
+        proxy: u16,
+        routed: AtomicUsize,
+    }
+
+    impl PortRouter {
+        fn new(reject: u16, proxy: u16) -> Arc<Self> {
+            Arc::new(Self {
+                reject,
+                proxy,
+                routed: AtomicUsize::new(0),
+            })
+        }
+
+        fn routed(&self) -> usize {
+            self.routed.load(Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl OutboundRouter for PortRouter {
+        async fn route(&self, addr: &Address) -> OutboundType {
+            panic!("UoT routed {addr} as TCP");
+        }
+
+        async fn route_udp(&self, addr: &Address) -> OutboundType {
+            self.routed.fetch_add(1, Ordering::SeqCst);
+            match addr.port() {
+                port if port == self.reject => OutboundType::Reject,
+                port if port == self.proxy => http_proxy(),
+                _ => direct(),
+            }
+        }
+    }
+
+    /// Sends `allow` direct and routes every other target with `inner`.
+    struct AllowOnly {
+        allow: Address,
+        inner: DirectRouter,
+    }
+
+    #[async_trait::async_trait]
+    impl OutboundRouter for AllowOnly {
+        async fn route(&self, addr: &Address) -> OutboundType {
+            panic!("UoT routed {addr} as TCP");
+        }
+
+        async fn route_udp(&self, addr: &Address) -> OutboundType {
+            if *addr == self.allow {
+                return direct();
+            }
+            self.inner.route_udp(addr).await
+        }
+    }
+
+    /// Answers every UDP route with the same outbound.
+    struct FixedRouter(OutboundType);
+
+    #[async_trait::async_trait]
+    impl OutboundRouter for FixedRouter {
+        async fn route(&self, addr: &Address) -> OutboundType {
+            panic!("UoT routed {addr} as TCP");
+        }
+
+        async fn route_udp(&self, _addr: &Address) -> OutboundType {
+            self.0.clone()
+        }
     }
 
     // ── shutdown-on-cancel ────────────────────────────────────────────────────
@@ -424,8 +821,7 @@ mod tests {
         handle_uot_stream(
             stream,
             UotVersion::V1,
-            DnsCache::new(),
-            Arc::new(NoopStats),
+            &open_server(),
             1,
             "127.0.0.1:1".parse().unwrap(),
             cancel,
@@ -457,8 +853,7 @@ mod tests {
         handle_uot_stream(
             stream,
             UotVersion::V1,
-            DnsCache::new(),
-            Arc::new(NoopStats),
+            &open_server(),
             1,
             "127.0.0.1:1".parse().unwrap(),
             CancellationToken::new(), // never fired
@@ -516,7 +911,7 @@ mod tests {
     async fn read_addr_parser_ipv4() {
         let data = [0x00, 8, 8, 8, 8, 0x00, 53]; // type=IPv4, 8.8.8.8:53
         let mut cursor = std::io::Cursor::new(&data);
-        let addr = read_addr_parser(&mut cursor).await.unwrap();
+        let addr = read_addr_parser(&mut cursor).await.unwrap().unwrap();
         assert_eq!(addr, Address::IPv4([8, 8, 8, 8], 53));
     }
 
@@ -552,17 +947,37 @@ mod tests {
         data.extend_from_slice(&443u16.to_be_bytes());
         let mut cursor = std::io::Cursor::new(&data);
         assert_eq!(
-            read_addr_parser(&mut cursor).await.unwrap(),
+            read_addr_parser(&mut cursor).await.unwrap().unwrap(),
             Address::IPv6(ipv6.octets(), 53)
         );
         assert_eq!(
-            read_addr_parser(&mut cursor).await.unwrap(),
+            read_addr_parser(&mut cursor).await.unwrap().unwrap(),
             Address::Domain("::1".into(), 53)
         );
         assert_eq!(
-            read_addr_parser(&mut cursor).await.unwrap(),
+            read_addr_parser(&mut cursor).await.unwrap().unwrap(),
             Address::Domain("example.com".into(), 443)
         );
+    }
+
+    /// A name that is not UTF-8 is read to its end, port included: it fails
+    /// its datagram alone, and the next address reads on. An unknown type, or
+    /// a stream that ends inside an address, fails the stream.
+    #[tokio::test]
+    async fn read_addr_parser_bad_name_fails_only_its_datagram() {
+        let mut data = vec![0x02, 2, 0xff, 0xfe];
+        data.extend_from_slice(&53u16.to_be_bytes());
+        data.extend_from_slice(&[0x00, 192, 0, 2, 1, 0, 53]);
+        let mut cursor = std::io::Cursor::new(&data);
+        assert!(read_addr_parser(&mut cursor).await.unwrap().is_err());
+        assert_eq!(
+            read_addr_parser(&mut cursor).await.unwrap().unwrap(),
+            Address::IPv4([192, 0, 2, 1], 53)
+        );
+        let mut unknown = std::io::Cursor::new([0x07u8, 0, 0, 0]);
+        assert!(read_addr_parser(&mut unknown).await.is_err());
+        let mut cut_short = std::io::Cursor::new([0x02u8, 5, b'a']);
+        assert!(read_addr_parser(&mut cut_short).await.is_err());
     }
 
     /// IP text in the FQDN type never reaches DNS, as before addresses were
@@ -616,10 +1031,86 @@ mod tests {
         assert_eq!(buf[0], 0x01); // IPv6 type
     }
 
-    // ── Connection logs ──────────────────────────────────────────────────────
+    // ── Routing ──────────────────────────────────────────────────────────────
+
+    /// Datagrams go to the address the router resolved (and so checked),
+    /// never to a fresh lookup; an IPv4-mapped address goes out as IPv4.
+    #[tokio::test]
+    async fn route_target_sends_to_the_routed_address() {
+        let checked: std::net::IpAddr = "203.0.113.7".parse().unwrap();
+        let router = Arc::new(FixedRouter(OutboundType::Direct {
+            resolved: Some(Arc::from([checked])),
+            dialer: None,
+        }));
+        // The lookup a relay would do itself answers differently.
+        let dns = mock_dns(&[("example.test", "198.51.100.9".parse().unwrap())]);
+        let server = test_server(router, dns, Arc::default());
+        let name = Address::Domain("example.test".into(), 53);
+        assert_eq!(
+            route_target(&server, &name).await,
+            Ok("203.0.113.7:53".parse().unwrap())
+        );
+
+        let server = test_server(
+            Arc::new(FixedRouter(direct())),
+            mock_dns(&[]),
+            Arc::default(),
+        );
+        let mapped: std::net::Ipv6Addr = "::ffff:192.0.2.1".parse().unwrap();
+        let dest = route_target(&server, &Address::IPv6(mapped.octets(), 53)).await;
+        assert_eq!(dest, Ok("192.0.2.1:53".parse().unwrap()));
+        let name = Address::Domain("unresolved.test".into(), 53);
+        assert_eq!(
+            route_target(&server, &name).await,
+            Err(UdpDrop::LookupFailed)
+        );
+    }
+
+    /// Repeated targets are routed once per TTL, drops included, and a full
+    /// cache evicts its oldest entry.
+    #[tokio::test(start_paused = true)]
+    async fn udp_routes_cache_targets_for_a_ttl_up_to_capacity() {
+        let router = PortRouter::new(1, 2);
+        let server = test_server(router.clone(), mock_dns(&[]), Arc::default());
+        let mut routes = UdpRoutes::default();
+        let target = |port| Address::IPv4([192, 0, 2, 1], port);
+        let sent_to = |port| Ok(SocketAddr::from(([192, 0, 2, 1], port)));
+
+        for _ in 0..2 {
+            assert_eq!(
+                routes.route(&server, &target(1)).await,
+                Err(UdpDrop::Rejected)
+            );
+            assert_eq!(
+                routes.route(&server, &target(2)).await,
+                Err(UdpDrop::Proxied)
+            );
+            assert_eq!(routes.route(&server, &target(53)).await, sent_to(53));
+        }
+        assert_eq!(router.routed(), 3);
+
+        tokio::time::advance(UDP_ROUTE_CACHE_TTL).await;
+        assert_eq!(routes.route(&server, &target(53)).await, sent_to(53));
+        assert_eq!(router.routed(), 4);
+
+        // Target 53 is now the oldest of a full cache.
+        let capacity = UDP_ROUTE_CACHE_CAPACITY as u16;
+        for port in 1000..1000 + capacity {
+            tokio::time::advance(Duration::from_millis(1)).await;
+            routes.route(&server, &target(port)).await.unwrap();
+        }
+        assert_eq!(routes.entries.len(), UDP_ROUTE_CACHE_CAPACITY);
+        assert_eq!(router.routed(), 4 + usize::from(capacity));
+        routes.route(&server, &target(53)).await.unwrap();
+        assert_eq!(router.routed(), 5 + usize::from(capacity));
+        // Evicting 1000 made room for 53; 1001 is still cached.
+        routes.route(&server, &target(1001)).await.unwrap();
+        assert_eq!(router.routed(), 5 + usize::from(capacity));
+    }
+
+    // ── Tunnels ──────────────────────────────────────────────────────────────
 
     use crate::logging::{start_log_worker, CachedLocalTime, LogSink, MemoryOutput, UdpLogPolicy};
-    use std::time::Duration;
     use tokio::io::DuplexStream;
 
     /// Target of connection events in this build (lib or bin).
@@ -634,10 +1125,9 @@ mod tests {
             .collect()
     }
 
-    /// A UDP echo on IPv6 loopback. The UoT socket binds `[::]:0`, from which
-    /// macOS refuses `send_to` to a plain IPv4 address; Linux allows it.
-    async fn spawn_udp_echo() -> SocketAddr {
-        let socket = UdpSocket::bind("[::1]:0").await.unwrap();
+    /// A UDP echo on `bind`.
+    async fn spawn_udp_echo(bind: &str) -> SocketAddr {
+        let socket = UdpSocket::bind(bind).await.unwrap();
         let addr = socket.local_addr().unwrap();
         tokio::spawn(async move {
             let mut buf = [0u8; 2048];
@@ -648,77 +1138,143 @@ mod tests {
         addr
     }
 
-    /// `ty` + 16 address bytes + port, for an IPv6 `SocketAddr`.
-    fn ipv6_addr(ty: u8, addr: SocketAddr) -> Vec<u8> {
-        let SocketAddr::V6(v6) = addr else {
-            panic!("not IPv6: {addr}");
+    /// A UDP socket nothing reads: a datagram that reached it stays queued.
+    async fn udp_sink(bind: &str) -> UdpSocket {
+        UdpSocket::bind(bind).await.unwrap()
+    }
+
+    fn assert_untouched(sink: &UdpSocket) {
+        let mut buf = [0u8; 64];
+        let received = sink.try_recv_from(&mut buf);
+        assert!(
+            matches!(&received, Err(e) if e.kind() == io::ErrorKind::WouldBlock),
+            "{:?} received {received:?}",
+            sink.local_addr()
+        );
+    }
+
+    fn address(addr: SocketAddr) -> Address {
+        match addr {
+            SocketAddr::V4(v4) => Address::IPv4(v4.ip().octets(), v4.port()),
+            SocketAddr::V6(v6) => Address::IPv6(v6.ip().octets(), v6.port()),
+        }
+    }
+
+    /// `addr` as `::ffff:a.b.c.d`.
+    fn ipv4_mapped(addr: SocketAddr) -> Address {
+        let SocketAddr::V4(v4) = addr else {
+            panic!("not IPv4: {addr}");
         };
-        [&[ty][..], &v6.ip().octets(), &v6.port().to_be_bytes()].concat()
+        Address::IPv6(v4.ip().to_ipv6_mapped().octets(), v4.port())
     }
 
-    /// A v2 request: isConnect, then a SocksaddrSerializer IPv6 address.
-    fn v2_request(is_connect: bool, addr: SocketAddr) -> Vec<u8> {
-        [vec![u8::from(is_connect)], ipv6_addr(0x04, addr)].concat()
+    /// `ipv4` + `ipv6` type bytes, then the address and port.
+    fn encode(addr: &Address, [ipv4, ipv6, fqdn]: [u8; 3]) -> Vec<u8> {
+        match addr {
+            Address::IPv4(ip, port) => [&[ipv4][..], ip, &port.to_be_bytes()].concat(),
+            Address::IPv6(ip, port) => [&[ipv6][..], ip, &port.to_be_bytes()].concat(),
+            Address::Domain(name, port) => [
+                &[fqdn, name.len() as u8][..],
+                name.as_bytes(),
+                &port.to_be_bytes(),
+            ]
+            .concat(),
+        }
     }
 
-    /// One datagram, with an AddrParser IPv6 address unless in connect mode.
-    fn datagram(to: Option<SocketAddr>, payload: &[u8]) -> Vec<u8> {
-        let mut frame = to.map(|to| ipv6_addr(0x01, to)).unwrap_or_default();
+    /// A v2 request: isConnect, then a SocksaddrSerializer address.
+    fn v2_request(is_connect: bool, target: &Address) -> Vec<u8> {
+        [
+            vec![u8::from(is_connect)],
+            encode(target, [0x01, 0x04, 0x03]),
+        ]
+        .concat()
+    }
+
+    /// One datagram, with an AddrParser address unless in connect mode.
+    fn datagram(to: Option<&Address>, payload: &[u8]) -> Vec<u8> {
+        let mut frame = to
+            .map(|to| encode(to, [0x00, 0x01, 0x02]))
+            .unwrap_or_default();
         frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
         frame.extend_from_slice(payload);
         frame
     }
 
-    /// Sends the request, then each datagram, reading its reply before the
-    /// next one (`reply_prefix` address bytes precede a reply's length). Then
-    /// closes its side and reads until the tunnel closes. Returns the
-    /// replies' payloads.
+    /// One reply: its source (per-packet mode only) and payload.
+    async fn read_reply(
+        client: &mut DuplexStream,
+        is_connect: bool,
+    ) -> (Option<SocketAddr>, Vec<u8>) {
+        let from = if is_connect {
+            None
+        } else {
+            let from = match client.read_u8().await.unwrap() {
+                0x00 => {
+                    let mut ip = [0u8; 4];
+                    client.read_exact(&mut ip).await.unwrap();
+                    SocketAddr::from((ip, client.read_u16().await.unwrap()))
+                }
+                0x01 => {
+                    let mut ip = [0u8; 16];
+                    client.read_exact(&mut ip).await.unwrap();
+                    SocketAddr::from((ip, client.read_u16().await.unwrap()))
+                }
+                other => panic!("reply address type {other:#x}"),
+            };
+            Some(from)
+        };
+        let len = client.read_u16().await.unwrap();
+        let mut payload = vec![0u8; usize::from(len)];
+        client.read_exact(&mut payload).await.unwrap();
+        (from, payload)
+    }
+
+    /// Sends the request and the datagrams, reads `replies` replies, then
+    /// closes its side and reads until the tunnel closes: nothing more may
+    /// come. Returns the replies.
     async fn uot_client(
         mut client: DuplexStream,
         request: Vec<u8>,
         datagrams: Vec<Vec<u8>>,
-        reply_prefix: usize,
-    ) -> Vec<Vec<u8>> {
+        replies: usize,
+        is_connect: bool,
+    ) -> Vec<(Option<SocketAddr>, Vec<u8>)> {
         client.write_all(&request).await.unwrap();
-        let mut replies = Vec::new();
-        for datagram in datagrams {
-            client.write_all(&datagram).await.unwrap();
-            let mut header = vec![0u8; reply_prefix + 2];
-            client.read_exact(&mut header).await.unwrap();
-            let len = u16::from_be_bytes([header[reply_prefix], header[reply_prefix + 1]]);
-            let mut payload = vec![0u8; usize::from(len)];
-            client.read_exact(&mut payload).await.unwrap();
-            replies.push(payload);
+        client.write_all(&datagrams.concat()).await.unwrap();
+        let mut received = Vec::new();
+        for _ in 0..replies {
+            received.push(read_reply(&mut client, is_connect).await);
         }
         client.shutdown().await.unwrap();
         let mut rest = Vec::new();
         client.read_to_end(&mut rest).await.unwrap();
-        replies
+        assert!(rest.is_empty(), "unexpected reply: {rest:?}");
+        received
     }
 
-    /// Runs one v2 tunnel for user 42 against `client`, bounded in time.
-    async fn run_uot(
+    /// Runs one v2 tunnel for user 42 on `server` against `client`, bounded
+    /// in time.
+    async fn run_uot<T>(
+        server: &Server,
         log: &ConnectionLog<'_>,
-        client: impl std::future::Future<Output = Vec<Vec<u8>>>,
-        server: DuplexStream,
-    ) -> Vec<Vec<u8>> {
+        client: impl std::future::Future<Output = T>,
+        stream: DuplexStream,
+    ) -> (Result<()>, T) {
         let tunnel = handle_uot_stream(
-            server,
+            stream,
             UotVersion::V2,
-            DnsCache::new(),
-            Arc::new(NoopStats),
+            server,
             42,
             PEER.parse().unwrap(),
             CancellationToken::new(),
             log,
         );
-        let (result, replies) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(Duration::from_secs(10), async {
             tokio::join!(tunnel, client)
         })
         .await
-        .expect("UoT tunnel did not end");
-        result.unwrap();
-        replies
+        .expect("UoT tunnel did not end")
     }
 
     fn capture() -> (
@@ -735,21 +1291,25 @@ mod tests {
 
     #[tokio::test]
     async fn uot_connect_mode_logs_target_once() {
-        let echo = spawn_udp_echo().await;
+        let echo = spawn_udp_echo("[::1]:0").await;
         let (output, _writer, sink, guard) = capture();
         let log = ConnectionLog::new(Some(&sink), 42, 7, PEER.parse().unwrap(), "h3");
         let datagrams = [b"a", b"b", b"c"]
             .iter()
             .map(|payload| datagram(None, &payload[..]))
             .collect();
-        let (client, server) = tokio::io::duplex(64 * 1024);
-        let replies = run_uot(
+        let (client, stream) = tokio::io::duplex(64 * 1024);
+        let request = v2_request(true, &address(echo));
+        let (result, replies) = run_uot(
+            &open_server(),
             &log,
-            uot_client(client, v2_request(true, echo), datagrams, 0),
-            server,
+            uot_client(client, request, datagrams, 3, true),
+            stream,
         )
         .await;
-        assert_eq!(replies, [b"a", b"b", b"c"]);
+        result.unwrap();
+        let payloads: Vec<_> = replies.into_iter().map(|(_, payload)| payload).collect();
+        assert_eq!(payloads, [b"a", b"b", b"c"]);
         drop(guard);
         let text = output.text();
         let events = event_lines(&text);
@@ -768,19 +1328,25 @@ mod tests {
 
     #[tokio::test]
     async fn uot_packet_mode_dedups_alternating_targets() {
-        let (a, b) = (spawn_udp_echo().await, spawn_udp_echo().await);
+        let (a, b) = (
+            spawn_udp_echo("[::1]:0").await,
+            spawn_udp_echo("[::1]:0").await,
+        );
         let (output, _writer, sink, guard) = capture();
         let log = ConnectionLog::new(Some(&sink), 42, 7, PEER.parse().unwrap(), "h2");
         let datagrams: Vec<_> = (0..100)
-            .map(|i| datagram(Some(if i % 2 == 0 { a } else { b }), b"x"))
+            .map(|i| datagram(Some(&address(if i % 2 == 0 { a } else { b })), b"x"))
             .collect();
-        let (client, server) = tokio::io::duplex(64 * 1024);
-        let replies = run_uot(
+        let (client, stream) = tokio::io::duplex(64 * 1024);
+        let request = v2_request(false, &address(a));
+        let (result, replies) = run_uot(
+            &open_server(),
             &log,
-            uot_client(client, v2_request(false, a), datagrams, 19),
-            server,
+            uot_client(client, request, datagrams, 100, false),
+            stream,
         )
         .await;
+        result.unwrap();
         assert_eq!(replies.len(), 100);
         drop(guard);
         let text = output.text();
@@ -798,30 +1364,45 @@ mod tests {
         }
     }
 
-    /// A datagram that cannot be sent (port 0 fails on macOS and Linux)
-    /// ends the tunnel as before, and is never logged as a target.
+    /// A per-packet datagram that cannot be sent (port 0 fails on macOS and
+    /// Linux) is dropped alone: not counted, never logged as a target, and
+    /// the next datagram still goes out.
     #[tokio::test]
-    async fn uot_send_failure_emits_nothing() {
+    async fn uot_packet_mode_send_failure_drops_only_that_datagram() {
+        let echo = spawn_udp_echo("[::1]:0").await;
         let (output, _writer, sink, guard) = capture();
         let log = ConnectionLog::new(Some(&sink), 42, 7, PEER.parse().unwrap(), "h2");
-        let unreachable: SocketAddr = "[::1]:0".parse().unwrap();
-        let (mut client, server) = tokio::io::duplex(64 * 1024);
-        let client = async move {
-            let request = [
-                v2_request(false, unreachable),
-                datagram(Some(unreachable), b"x"),
-            ];
-            client.write_all(&request.concat()).await.unwrap();
-            // The tunnel closes its side: EOF, with no reply.
-            let mut rest = Vec::new();
-            client.read_to_end(&mut rest).await.unwrap();
-            assert!(rest.is_empty(), "unexpected reply: {rest:?}");
-            Vec::new()
-        };
-        run_uot(&log, client, server).await;
+        let stats = Arc::new(Traffic::default());
+        let dns = DnsCache::new();
+        let router = Arc::new(DirectRouter::with_cache(false, dns.clone()));
+        let server = test_server(router, dns, stats.clone());
+        let unsendable = address("[::1]:0".parse().unwrap());
+        let datagrams = vec![
+            datagram(Some(&unsendable), b"lost"),
+            datagram(Some(&address(echo)), b"sent"),
+        ];
+        let (client, stream) = tokio::io::duplex(64 * 1024);
+        let request = v2_request(false, &unsendable);
+        let (result, replies) = run_uot(
+            &server,
+            &log,
+            uot_client(client, request, datagrams, 1, false),
+            stream,
+        )
+        .await;
+        result.unwrap();
+        assert_eq!(replies, [(Some(echo), b"sent".to_vec())]);
+        assert_eq!(stats.upload.load(Ordering::Relaxed), 4);
+        assert_eq!(stats.download.load(Ordering::Relaxed), 4);
         drop(guard);
         let text = output.text();
-        assert!(event_lines(&text).is_empty(), "{text}");
+        let events = event_lines(&text);
+        assert_eq!(events.len(), 1, "{text}");
+        assert!(
+            events[0].ends_with(&format!(" target_port={}", echo.port())),
+            "{}",
+            events[0]
+        );
     }
 
     /// With INFO off there is no sink: datagrams flow and nothing is logged,
@@ -829,7 +1410,10 @@ mod tests {
     #[tokio::test]
     async fn uot_packet_mode_disabled_logging_emits_nothing() {
         use tracing::instrument::WithSubscriber as _;
-        let (a, b) = (spawn_udp_echo().await, spawn_udp_echo().await);
+        let (a, b) = (
+            spawn_udp_echo("[::1]:0").await,
+            spawn_udp_echo("[::1]:0").await,
+        );
         let (output, writer, _sink, guard) = capture();
         let subscriber = tracing_subscriber::fmt()
             .with_writer(writer.clone())
@@ -840,24 +1424,266 @@ mod tests {
             .finish();
         let log = ConnectionLog::new(None, 42, 7, PEER.parse().unwrap(), "h2");
         let datagrams: Vec<_> = (0..10)
-            .map(|i| datagram(Some(if i % 2 == 0 { a } else { b }), b"x"))
+            .map(|i| datagram(Some(&address(if i % 2 == 0 { a } else { b })), b"x"))
             .collect();
-        let (client, server) = tokio::io::duplex(64 * 1024);
-        let replies = async {
+        let (client, stream) = tokio::io::duplex(64 * 1024);
+        let request = v2_request(false, &address(a));
+        let server = open_server();
+        let (result, replies) = async {
             tracing::info!("uot probe");
             run_uot(
+                &server,
                 &log,
-                uot_client(client, v2_request(false, a), datagrams, 19),
-                server,
+                uot_client(client, request, datagrams, 10, false),
+                stream,
             )
             .await
         }
         .with_subscriber(subscriber)
         .await;
+        result.unwrap();
         assert_eq!(replies.len(), 10);
         drop(guard);
         let text = output.text();
         assert!(text.contains("uot probe"), "{text}");
         assert!(event_lines(&text).is_empty(), "{text}");
+    }
+
+    /// Every per-packet target is routed as UDP, once per cache TTL: a
+    /// rejected or proxied target's datagrams are dropped, uncounted and
+    /// unlogged, and the tunnel goes on.
+    #[tokio::test]
+    async fn uot_packet_mode_routes_each_target() {
+        // One address family, so the router's ports cannot coincide.
+        let rejected = udp_sink("[::1]:0").await;
+        let proxied = udp_sink("[::1]:0").await;
+        let echo = spawn_udp_echo("[::1]:0").await;
+        let router = PortRouter::new(
+            rejected.local_addr().unwrap().port(),
+            proxied.local_addr().unwrap().port(),
+        );
+        let stats = Arc::new(Traffic::default());
+        let server = test_server(router.clone(), DnsCache::new(), stats.clone());
+        let (output, _writer, sink, guard) = capture();
+        let log = ConnectionLog::new(Some(&sink), 42, 7, PEER.parse().unwrap(), "h2");
+        let targets = [
+            address(rejected.local_addr().unwrap()),
+            address(echo),
+            address(proxied.local_addr().unwrap()),
+        ];
+        let datagrams = (0..9)
+            .map(|i| datagram(Some(&targets[i % 3]), b"x"))
+            .collect();
+        let (client, stream) = tokio::io::duplex(64 * 1024);
+        let request = v2_request(false, &targets[0]);
+        let (result, replies) = run_uot(
+            &server,
+            &log,
+            uot_client(client, request, datagrams, 3, false),
+            stream,
+        )
+        .await;
+        result.unwrap();
+        assert!(replies.iter().all(|reply| reply.0 == Some(echo)));
+        assert_untouched(&rejected);
+        assert_untouched(&proxied);
+        assert_eq!(router.routed(), 3);
+        assert_eq!(stats.upload.load(Ordering::Relaxed), 3);
+        drop(guard);
+        let text = output.text();
+        let events = event_lines(&text);
+        assert_eq!(events.len(), 1, "{text}");
+        assert!(
+            events[0].ends_with(&format!(" target_port={}", echo.port())),
+            "{}",
+            events[0]
+        );
+    }
+
+    /// With private IPs blocked, no datagram reaches a private address, by
+    /// any spelling: IPv4, IPv6, IPv4-mapped, `::`, a name resolving to one,
+    /// IP text in the FQDN type; the tunnel goes on.
+    #[tokio::test]
+    async fn uot_packet_mode_drops_private_targets() {
+        let private4 = udp_sink("127.0.0.1:0").await;
+        let private6 = udp_sink("[::1]:0").await;
+        let (p4, p6) = (
+            private4.local_addr().unwrap(),
+            private6.local_addr().unwrap(),
+        );
+        let echo = spawn_udp_echo("[::1]:0").await;
+        let localhost: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+        // As the system resolver does, an IP text resolves to itself.
+        let dns = mock_dns(&[("internal.test", localhost), ("127.0.0.1", localhost)]);
+        let router = Arc::new(AllowOnly {
+            allow: address(echo),
+            inner: DirectRouter::with_cache(true, dns.clone()),
+        });
+        let stats = Arc::new(Traffic::default());
+        let server = test_server(router, dns, stats.clone());
+        let log = ConnectionLog::new(None, 42, 7, PEER.parse().unwrap(), "h2");
+        let mut datagrams: Vec<_> = [
+            address(p4),
+            address(p6),
+            ipv4_mapped(p4),
+            Address::IPv6(std::net::Ipv6Addr::UNSPECIFIED.octets(), p6.port()),
+            Address::Domain("internal.test".into(), p4.port()),
+            Address::Domain("127.0.0.1".into(), p4.port()),
+            Address::Domain("unresolved.test".into(), p4.port()),
+        ]
+        .iter()
+        .map(|target| datagram(Some(target), b"private"))
+        .collect();
+        datagrams.push(datagram(Some(&address(echo)), b"public"));
+        let (client, stream) = tokio::io::duplex(64 * 1024);
+        let request = v2_request(false, &address(p4));
+        let (result, replies) = run_uot(
+            &server,
+            &log,
+            uot_client(client, request, datagrams, 1, false),
+            stream,
+        )
+        .await;
+        result.unwrap();
+        assert_eq!(replies, [(Some(echo), b"public".to_vec())]);
+        assert_untouched(&private4);
+        assert_untouched(&private6);
+        assert_eq!(stats.upload.load(Ordering::Relaxed), 6);
+    }
+
+    /// A connect-mode target that is not routed ends the tunnel before any
+    /// datagram is sent or a target logged.
+    #[tokio::test]
+    async fn uot_connect_mode_unrouted_target_ends_the_tunnel() {
+        let target = udp_sink("[::1]:0").await;
+        let port = target.local_addr().unwrap().port();
+        let dns = DnsCache::new();
+        let cases: [(&str, Arc<dyn OutboundRouter>, &str); 3] = [
+            (
+                "private",
+                Arc::new(DirectRouter::with_cache(true, dns.clone())),
+                "rejected by the router",
+            ),
+            (
+                "rejected",
+                PortRouter::new(port, 0),
+                "rejected by the router",
+            ),
+            ("proxy", PortRouter::new(0, port), "routed to a proxy"),
+        ];
+        for (name, router, reason) in cases {
+            let server = test_server(router, dns.clone(), Arc::default());
+            let (output, _writer, sink, guard) = capture();
+            let log = ConnectionLog::new(Some(&sink), 42, 7, PEER.parse().unwrap(), "h2");
+            let (client, stream) = tokio::io::duplex(64 * 1024);
+            let request = v2_request(true, &address(target.local_addr().unwrap()));
+            let datagrams = vec![datagram(None, b"x")];
+            let (result, replies) = run_uot(
+                &server,
+                &log,
+                uot_client(client, request, datagrams, 0, true),
+                stream,
+            )
+            .await;
+            let error = result.expect_err(name).to_string();
+            assert!(error.contains(reason), "{name}: {error}");
+            assert!(replies.is_empty());
+            assert_untouched(&target);
+            drop(guard);
+            let text = output.text();
+            assert!(event_lines(&text).is_empty(), "{name}: {text}");
+        }
+    }
+
+    /// Datagrams reach IPv4 and IPv6 targets alike, each from a socket of
+    /// its family (macOS refuses IPv4 targets on an IPv6 socket); an
+    /// IPv4-mapped target goes out, and its reply comes back, as IPv4.
+    #[tokio::test]
+    async fn uot_relays_ipv4_and_ipv6_targets() {
+        let echo4 = spawn_udp_echo("127.0.0.1:0").await;
+        let echo6 = spawn_udp_echo("[::1]:0").await;
+        let datagrams = vec![
+            datagram(Some(&address(echo4)), b"4"),
+            datagram(Some(&address(echo6)), b"6"),
+            datagram(Some(&ipv4_mapped(echo4)), b"m"),
+            datagram(
+                Some(&Address::Domain("127.0.0.1".into(), echo4.port())),
+                b"d",
+            ),
+        ];
+        let (client, stream) = tokio::io::duplex(64 * 1024);
+        let log = ConnectionLog::new(None, 42, 7, PEER.parse().unwrap(), "h2");
+        let request = v2_request(false, &address(echo4));
+        let (result, mut replies) = run_uot(
+            &open_server(),
+            &log,
+            uot_client(client, request, datagrams, 4, false),
+            stream,
+        )
+        .await;
+        result.unwrap();
+        // The two sockets' replies may interleave.
+        replies.sort_by(|a, b| a.1.cmp(&b.1));
+        assert_eq!(
+            replies,
+            [
+                (Some(echo4), b"4".to_vec()),
+                (Some(echo6), b"6".to_vec()),
+                (Some(echo4), b"d".to_vec()),
+                (Some(echo4), b"m".to_vec()),
+            ]
+        );
+
+        for target in [address(echo4), ipv4_mapped(echo4), address(echo6)] {
+            let (client, stream) = tokio::io::duplex(64 * 1024);
+            let request = v2_request(true, &target);
+            let datagrams = vec![datagram(None, b"c")];
+            let (result, replies) = run_uot(
+                &open_server(),
+                &log,
+                uot_client(client, request, datagrams, 1, true),
+                stream,
+            )
+            .await;
+            result.unwrap();
+            assert_eq!(replies, [(None, b"c".to_vec())], "{target}");
+        }
+    }
+
+    /// A per-packet datagram whose name is not UTF-8 is dropped alone; an
+    /// unknown address type ends the tunnel.
+    #[tokio::test]
+    async fn uot_packet_mode_undecodable_target() {
+        let echo = spawn_udp_echo("[::1]:0").await;
+        let log = ConnectionLog::new(None, 42, 7, PEER.parse().unwrap(), "h2");
+        let mut bad_name = vec![0x02, 2, 0xff, 0xfe, 0, 53];
+        bad_name.extend_from_slice(&[0, 3]);
+        bad_name.extend_from_slice(b"bad");
+        let datagrams = vec![bad_name, datagram(Some(&address(echo)), b"good")];
+        let (client, stream) = tokio::io::duplex(64 * 1024);
+        let request = v2_request(false, &address(echo));
+        let (result, replies) = run_uot(
+            &open_server(),
+            &log,
+            uot_client(client, request, datagrams, 1, false),
+            stream,
+        )
+        .await;
+        result.unwrap();
+        assert_eq!(replies, [(Some(echo), b"good".to_vec())]);
+
+        let (mut client, stream) = tokio::io::duplex(64 * 1024);
+        let client = async move {
+            let request = v2_request(false, &address(echo));
+            client.write_all(&request).await.unwrap();
+            client.write_all(&[0x07, 0, 0, 0, 0]).await.unwrap();
+            // The tunnel closes its side without a reply.
+            let mut rest = Vec::new();
+            client.read_to_end(&mut rest).await.unwrap();
+            rest
+        };
+        let (result, rest) = run_uot(&open_server(), &log, client, stream).await;
+        result.unwrap();
+        assert!(rest.is_empty(), "unexpected reply: {rest:?}");
     }
 }

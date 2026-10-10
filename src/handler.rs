@@ -160,12 +160,11 @@ pub async fn process_h2_request_pingora(
     log::debug!(peer = %peer_addr, user_id = user_id, target = %target, "H2-pingora CONNECT authenticated");
 
     // Route the connection.
-    let outbound_type = server.router.route(&target).await;
-    if matches!(outbound_type, hooks::OutboundType::Reject) {
+    let Some(tunnel) = route_tunnel(&server, &target).await else {
         log::debug!(peer = %peer_addr, target = %target, "H2-pingora rejected by router");
         send_pingora_status(session, 403).await;
         return Ok(());
-    }
+    };
 
     // Send 200 with naive Padding response header.
     let mut resp =
@@ -203,7 +202,7 @@ pub async fn process_h2_request_pingora(
             target,
             peer_addr,
             user_id,
-            outbound_type,
+            tunnel,
             "h2",
         )
         .await
@@ -317,12 +316,11 @@ pub async fn process_h3_request_quiche(
     log::authentication(peer_addr, true);
     log::debug!(peer = %peer_addr, user_id = user_id, target = %target, "H3-quiche CONNECT authenticated");
 
-    let outbound_type = server.router.route(&target).await;
-    if matches!(outbound_type, hooks::OutboundType::Reject) {
+    let Some(tunnel) = route_tunnel(server, &target).await else {
         log::debug!(peer = %peer_addr, target = %target, "H3-quiche connection rejected");
         send_status(&mut frame_sender, b"403").await;
         return Ok(());
-    }
+    };
 
     // Send 200 with Padding response header.  Naive expects this exact set.
     let padding_value = generate_padding_header();
@@ -345,19 +343,34 @@ pub async fn process_h3_request_quiche(
     let combined = tokio::io::join(reader, writer);
     let padded = NaivePaddedTransport::new(combined);
 
-    process_tunnel(
-        server,
-        padded,
-        target,
-        peer_addr,
-        user_id,
-        outbound_type,
-        "h3",
-    )
-    .await
+    process_tunnel(server, padded, target, peer_addr, user_id, tunnel, "h3").await
 }
 
 // ── Shared tunnel logic ───────────────────────────────────────────────────────
+
+/// How an accepted CONNECT tunnel is served.
+enum Tunnel {
+    /// UDP-over-TCP: the UoT relay routes the target of every datagram.
+    Uot(uot::UotVersion),
+    /// TCP to the target through the outbound the router chose.
+    Tcp(hooks::OutboundType),
+}
+
+/// Routes a CONNECT target; `None` when the router rejects it. A UoT magic
+/// address names no destination and is not routed: DNS cannot resolve it,
+/// so the default router (unresolved names refused while private IPs are
+/// blocked) would refuse every UoT tunnel.
+async fn route_tunnel(server: &Server, target: &Address) -> Option<Tunnel> {
+    if let Address::Domain(host, _) = target {
+        if let Some(version) = uot::detect_uot(host) {
+            return Some(Tunnel::Uot(version));
+        }
+    }
+    match server.router.route(target).await {
+        hooks::OutboundType::Reject => None,
+        outbound => Some(Tunnel::Tcp(outbound)),
+    }
+}
 
 /// Common post-auth tunnel processing (works for both H2 and H3).
 /// `transport` is `"h2"` or `"h3"`, for connection logs.
@@ -367,7 +380,7 @@ async fn process_tunnel<T>(
     target: Address,
     peer_addr: SocketAddr,
     user_id: UserId,
-    outbound_type: hooks::OutboundType,
+    tunnel: Tunnel,
     transport: &'static str,
 ) -> Result<()>
 where
@@ -390,27 +403,27 @@ where
     // Record request stat.
     server.stats.record_request(user_id);
 
-    // Detect UDP-over-TCP magic address and route to UoT handler.
-    let target_host = target.host();
-    if let Some(uot_version) = uot::detect_uot(&target_host) {
-        log::debug!(
-            peer = %peer_addr,
-            user_id = user_id,
-            version = ?uot_version,
-            "UoT connection"
-        );
-        return uot::handle_uot_stream(
-            padded,
-            uot_version,
-            server.dns_cache.clone(),
-            Arc::clone(&server.stats),
-            user_id,
-            peer_addr,
-            cancel_token,
-            &log,
-        )
-        .await;
-    }
+    let outbound_type = match tunnel {
+        Tunnel::Uot(uot_version) => {
+            log::debug!(
+                peer = %peer_addr,
+                user_id = user_id,
+                version = ?uot_version,
+                "UoT connection"
+            );
+            return uot::handle_uot_stream(
+                padded,
+                uot_version,
+                server,
+                user_id,
+                peer_addr,
+                cancel_token,
+                &log,
+            )
+            .await;
+        }
+        Tunnel::Tcp(outbound_type) => outbound_type,
+    };
 
     // Handle regular TCP tunnel based on outbound type.
     match outbound_type {
@@ -944,6 +957,21 @@ mod tests {
         }
     }
 
+    fn test_conn_config(connect: Duration) -> ConnConfig {
+        ConnConfig {
+            idle_timeout: Duration::from_secs(5),
+            uplink_only_timeout: Duration::from_secs(1),
+            downlink_only_timeout: Duration::from_secs(1),
+            connect_timeout: connect,
+            request_timeout: Duration::from_secs(5),
+            tls_handshake_timeout: Duration::from_secs(10),
+            buffer_size: 32 * 1024,
+            tcp_backlog: 1024,
+            tcp_nodelay: true,
+            max_connections: 1024,
+        }
+    }
+
     /// `process_tunnel` takes the outbound as given; the router (reject all)
     /// only answers the h3 entry tests.
     fn log_test_server(sink: LogSink, credential: &'static str, connect: Duration) -> Server {
@@ -951,18 +979,7 @@ mod tests {
             .authenticator(Arc::new(OnlyCredential(credential)))
             .stats(Arc::new(NoopStats))
             .router(Arc::new(RejectAll))
-            .conn_config(ConnConfig {
-                idle_timeout: Duration::from_secs(5),
-                uplink_only_timeout: Duration::from_secs(1),
-                downlink_only_timeout: Duration::from_secs(1),
-                connect_timeout: connect,
-                request_timeout: Duration::from_secs(5),
-                tls_handshake_timeout: Duration::from_secs(10),
-                buffer_size: 32 * 1024,
-                tcp_backlog: 1024,
-                tcp_nodelay: true,
-                max_connections: 1024,
-            })
+            .conn_config(test_conn_config(connect))
             .dns_cache(dns_cache_rs::DnsCache::new())
             .connection_log_sink(sink)
             .build()
@@ -984,7 +1001,7 @@ mod tests {
             target,
             PEER.parse().unwrap(),
             42,
-            outbound,
+            Tunnel::Tcp(outbound),
             transport,
         );
         tokio::time::timeout(Duration::from_secs(10), tunnel)
@@ -1009,7 +1026,7 @@ mod tests {
             target,
             PEER.parse().unwrap(),
             42,
-            outbound,
+            Tunnel::Tcp(outbound),
             transport,
         );
         tokio::pin!(tunnel);
@@ -1334,6 +1351,38 @@ mod tests {
         }
         .with_subscriber(subscriber)
         .await;
+    }
+
+    /// A DNS cache whose every lookup fails, as for the UoT magic names.
+    fn failing_dns() -> dns_cache_rs::DnsCache {
+        dns_cache_rs::DnsCache::builder()
+            .resolver_arc(Arc::new(dns_cache_rs::MockResolver::new()))
+            .build()
+            .expect("DnsCache build")
+    }
+
+    /// A UoT magic address names no destination (each datagram's is routed
+    /// by the UoT relay) and DNS cannot resolve it: the default router
+    /// (private IPs blocked, unresolved domains refused) must not see it.
+    #[tokio::test]
+    async fn test_uot_magic_address_is_not_routed() {
+        for authority in ["sp.v2.udp-over-tcp.arpa:0", "SP.UDP-OVER-TCP.ARPA:0"] {
+            let dns = failing_dns();
+            let (_output, writer, _sink, _guard) = log_capture();
+            let server = Server::builder()
+                .authenticator(Arc::new(OnlyCredential(TEST_UUID)))
+                .stats(Arc::new(NoopStats))
+                .router(Arc::new(hooks::DirectRouter::with_cache(true, dns.clone())))
+                .conn_config(test_conn_config(Duration::from_secs(2)))
+                .dns_cache(dns)
+                .build();
+            // No body: the tunnel ends at once, after the response.
+            let (headers, mut responses, body) = h3_connect(authority, &basic_auth(TEST_UUID));
+            drop(body);
+            run_h3_entry(&server, &writer, headers, tracing::Level::ERROR).await;
+            let status = response_status(&mut responses);
+            assert_eq!(String::from_utf8_lossy(&status), "200", "{authority}");
+        }
     }
 
     /// A client-chosen `:authority` that a router rejects shows up only

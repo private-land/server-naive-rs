@@ -595,6 +595,134 @@ mod tests {
         assert!(!text.contains(&credential), "{text}");
     }
 
+    /// UDP-over-TCP end to end: the magic address is accepted without being
+    /// routed (this router rejects every CONNECT target), and a datagram,
+    /// routed as UDP, comes back through the padded H2 stream.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pingora_h2_uot_round_trip() {
+        use crate::core::hooks::{OutboundRouter, OutboundType};
+        use crate::core::Address;
+
+        struct UdpOnly(Address);
+        #[async_trait]
+        impl OutboundRouter for UdpOnly {
+            async fn route(&self, _addr: &Address) -> OutboundType {
+                OutboundType::Reject
+            }
+            async fn route_udp(&self, addr: &Address) -> OutboundType {
+                if *addr != self.0 {
+                    return OutboundType::Reject;
+                }
+                OutboundType::Direct {
+                    resolved: None,
+                    dialer: None,
+                }
+            }
+        }
+
+        let echo = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let echo_port = echo.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            while let Ok((n, from)) = echo.recv_from(&mut buf).await {
+                let _ = echo.send_to(&buf[..n], from).await;
+            }
+        });
+
+        install_crypto();
+        let (cert_file, key_file, cert_der) = gen_cert_files();
+        let port = pre_bind_port();
+        let dns_cache = dns_cache_rs::DnsCache::new();
+        let server = Arc::new(
+            Server::builder()
+                .authenticator(Arc::new(AcceptAllAuth))
+                .stats(Arc::new(NoopStats))
+                .router(Arc::new(UdpOnly(Address::IPv4([127, 0, 0, 1], echo_port))))
+                .conn_config(test_conn_config())
+                .dns_cache(dns_cache)
+                .build(),
+        );
+        let cfg = make_test_server_config(port, cert_file.path(), key_file.path());
+        let _pingora_thread = spawn_pingora(server, cfg, CancellationToken::new());
+        wait_for_port(port, Duration::from_secs(10)).await;
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert_der).unwrap();
+        let mut tls_config = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        tls_config.alpn_protocols = vec![b"h2".to_vec()];
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(tls_config));
+        let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("tcp connect");
+        let server_name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+        let tls = connector.connect(server_name, tcp).await.expect("tls");
+        let (mut h2_client, conn) = h2::client::handshake(tls).await.expect("h2 handshake");
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+
+        let req = http::Request::builder()
+            .method(http::Method::CONNECT)
+            .uri("sp.v2.udp-over-tcp.arpa:0")
+            .header("padding", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+            .header("proxy-authorization", "Basic dXNlcjp1dWlk")
+            .body(())
+            .unwrap();
+        let (resp_fut, mut send_stream) = h2_client.send_request(req, false).expect("send_request");
+        let resp = tokio::time::timeout(Duration::from_secs(5), resp_fut)
+            .await
+            .expect("recv_response timeout")
+            .expect("recv_response error");
+        assert_eq!(resp.status(), http::StatusCode::OK);
+
+        // v2 request (per-packet mode), then one datagram to the echo, in
+        // one naive padding frame: [2B length][1B padding length][data].
+        let mut data = vec![0x00, 0x01, 127, 0, 0, 1];
+        data.extend_from_slice(&echo_port.to_be_bytes());
+        data.extend_from_slice(&[0x00, 127, 0, 0, 1]);
+        data.extend_from_slice(&echo_port.to_be_bytes());
+        data.extend_from_slice(&[0, 4]);
+        data.extend_from_slice(b"ping");
+        let mut frame = (data.len() as u16).to_be_bytes().to_vec();
+        frame.push(0);
+        frame.extend_from_slice(&data);
+        send_stream
+            .send_data(bytes::Bytes::from(frame), false)
+            .expect("send datagram");
+
+        // The reply: [0x00][127.0.0.1][port][2B length]["ping"], maybe
+        // split over several padding frames.
+        let mut body = resp.into_body();
+        let mut received = Vec::new();
+        let mut reply = Vec::new();
+        while reply.len() < 13 {
+            if received.len() >= 3 {
+                let len = usize::from(u16::from_be_bytes([received[0], received[1]]));
+                let frame = 3 + len + usize::from(received[2]);
+                if received.len() >= frame {
+                    reply.extend_from_slice(&received[3..3 + len]);
+                    received.drain(..frame);
+                    continue;
+                }
+            }
+            let chunk = tokio::time::timeout(Duration::from_secs(5), body.data())
+                .await
+                .expect("reply timeout")
+                .expect("tunnel closed before the reply")
+                .expect("body error");
+            let _ = body.flow_control().release_capacity(chunk.len());
+            received.extend_from_slice(&chunk);
+        }
+        let mut expected = vec![0x00, 127, 0, 0, 1];
+        expected.extend_from_slice(&echo_port.to_be_bytes());
+        expected.extend_from_slice(&[0, 4]);
+        expected.extend_from_slice(b"ping");
+        assert_eq!(reply, expected);
+        let _ = send_stream.send_data(bytes::Bytes::new(), true);
+    }
+
     /// #3: TCP keepalive must be explicitly set so dead peers are detected
     /// in ~45s (3 × 15s) instead of the OS default (~11 minutes on Linux).
     #[test]
