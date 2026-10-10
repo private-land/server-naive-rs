@@ -17,7 +17,7 @@ http = "1.4.0"
 thiserror = "2.0"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["tracing-log", "std", "local-time", "fmt", "ansi"] }
-time = { version = "0.3", features = ["macros", "local-offset"] }
+time = { version = "0.3", features = ["formatting", "macros", "local-offset"] }
 tokio-util = "0.7"
 scopeguard = "1.2.0"
 dashmap = "6.1"

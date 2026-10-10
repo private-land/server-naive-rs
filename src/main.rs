@@ -15,6 +15,7 @@ mod core;
 mod error;
 mod handler;
 mod logger;
+mod logging;
 mod pingora_runner;
 mod quiche_runner;
 mod transport;

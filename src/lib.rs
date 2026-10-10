@@ -6,6 +6,7 @@ pub mod core;
 pub mod error;
 pub mod handler;
 pub mod logger;
+pub mod logging;
 pub mod pingora_runner;
 pub mod quiche_runner;
 pub mod transport;
