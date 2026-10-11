@@ -1189,5 +1189,303 @@ mod tests {
 
             driver_task.abort();
         }
+
+        // ── Revocation over real H3: `run_h3_server_quiche` with a real
+        // NaiveUserManager, updated the way panel-core updates it (install
+        // the list, then `on_user_diff`), with the callback main.rs installs.
+
+        const UUID_A: &str = "00000000-0000-4000-8000-00000000000a";
+        const UUID_A2: &str = "00000000-0000-4000-8000-0000000000a2";
+        const UUID_B: &str = "00000000-0000-4000-8000-00000000000b";
+
+        type H3Client = h3::client::SendRequest<h3_quinn::OpenStreams, bytes::Bytes>;
+        type H3Stream = h3::client::RequestStream<h3_quinn::BidiStream<bytes::Bytes>, bytes::Bytes>;
+
+        fn panel_user(id: i64, uuid: &str) -> panel_core::User {
+            panel_core::User {
+                id,
+                uuid: uuid.to_string(),
+            }
+        }
+
+        /// An h3 client connection (its own QUIC connection) to `addr`,
+        /// retrying while the server starts.
+        async fn h3_client(cert: CertificateDer<'static>, addr: std::net::SocketAddr) -> H3Client {
+            let connect = async {
+                loop {
+                    if let Ok(conn) = quinn_connect(cert.clone(), addr).await {
+                        return conn;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            };
+            let quic_conn = tokio::time::timeout(Duration::from_secs(10), connect)
+                .await
+                .expect("client connect should not time out");
+            let (mut h3_driver, send_req) = h3::client::new(h3_quinn::Connection::new(quic_conn))
+                .await
+                .unwrap();
+            tokio::spawn(std::future::poll_fn(move |cx| h3_driver.poll_close(cx)));
+            // Let SETTINGS flush so CONNECT is allowed before it is sent.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            send_req
+        }
+
+        /// A naive CONNECT to `authority` as the user of `uuid`.
+        async fn h3_connect_as(
+            client: &H3Client,
+            authority: &str,
+            uuid: &str,
+        ) -> (http::StatusCode, H3Stream) {
+            use base64::Engine as _;
+            let credential =
+                base64::engine::general_purpose::STANDARD.encode(format!("user:{uuid}"));
+            let req = http::Request::builder()
+                .method(http::Method::CONNECT)
+                .uri(authority)
+                .header("padding", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+                .header("proxy-authorization", format!("Basic {credential}"))
+                .body(())
+                .unwrap();
+            let mut stream = client.clone().send_request(req).await.unwrap();
+            let resp = tokio::time::timeout(Duration::from_secs(5), stream.recv_response())
+                .await
+                .expect("recv_response timed out")
+                .expect("recv_response failed");
+            (resp.status(), stream)
+        }
+
+        /// Reads naive padding frames until `len` payload bytes arrived.
+        async fn h3_read_padded(stream: &mut H3Stream, len: usize) -> Vec<u8> {
+            use bytes::Buf as _;
+            let mut received = Vec::new();
+            let mut payload = Vec::new();
+            while payload.len() < len {
+                if received.len() >= 3 {
+                    let data = usize::from(u16::from_be_bytes([received[0], received[1]]));
+                    let frame = 3 + data + usize::from(received[2]);
+                    if received.len() >= frame {
+                        payload.extend_from_slice(&received[3..3 + data]);
+                        received.drain(..frame);
+                        continue;
+                    }
+                }
+                let mut chunk = tokio::time::timeout(Duration::from_secs(5), stream.recv_data())
+                    .await
+                    .expect("no data")
+                    .expect("recv_data failed")
+                    .expect("response ended early");
+                while chunk.has_remaining() {
+                    let part = chunk.chunk();
+                    received.extend_from_slice(part);
+                    let n = part.len();
+                    chunk.advance(n);
+                }
+            }
+            payload
+        }
+
+        /// One echo round trip, in a naive padding frame.
+        async fn h3_round_trip(stream: &mut H3Stream) {
+            stream
+                .send_data(bytes::Bytes::from_static(&[
+                    0, 4, 0, b'p', b'i', b'n', b'g',
+                ]))
+                .await
+                .expect("send ping");
+            assert_eq!(h3_read_padded(stream, 4).await, b"ping");
+        }
+
+        /// Opens a tunnel to the echo as the user of `uuid`, and checks it
+        /// relays.
+        async fn h3_open(client: &H3Client, echo_port: u16, uuid: &str) -> H3Stream {
+            let (status, mut stream) =
+                h3_connect_as(client, &format!("127.0.0.1:{echo_port}"), uuid).await;
+            assert_eq!(status, http::StatusCode::OK);
+            h3_round_trip(&mut stream).await;
+            stream
+        }
+
+        /// Whether the tunnel's response ends (FIN or reset) within `limit`.
+        async fn h3_ends_within(stream: &mut H3Stream, limit: Duration) -> bool {
+            let end = async { while let Ok(Some(_)) = stream.recv_data().await {} };
+            tokio::time::timeout(limit, end).await.is_ok()
+        }
+
+        async fn h3_wait_for_tunnels(server: &crate::core::Server, count: usize) {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while server.conn_manager.connection_count() != count {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "{} tunnels registered, not {count}",
+                    server.conn_manager.connection_count()
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+
+        /// Revoking user 1 over H3 (`revocation`: "removed", "uuid changed"
+        /// or "removed and added back" with the same UUID) ends its
+        /// established, idle tunnel at once; user 2's tunnel stays. A tunnel
+        /// user 1 opens after the renewal, before the kick runs, survives
+        /// that late kick and a repeated one.
+        async fn h3_revocation_ends_only_the_revoked_tunnels(revocation: &str) {
+            use crate::business::{revocation_kicker, NaiveAuthenticator, NaiveUserManager};
+            use crate::core::hooks::{Authenticator, DirectRouter, StatsCollector};
+            use crate::core::{Server, UserId};
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+            struct NoopStats;
+            impl StatsCollector for NoopStats {
+                fn record_request(&self, _user_id: UserId) {}
+                fn record_upload(&self, _user_id: UserId, _bytes: u64) {}
+                fn record_download(&self, _user_id: UserId, _bytes: u64) {}
+            }
+
+            install_crypto();
+            let (cert_file, key_file, cert_der) = gen_cert_files();
+            let users = Arc::new(NaiveUserManager::new(|uuid: &str| uuid.to_string()));
+            users
+                .init(&[panel_user(1, UUID_A), panel_user(2, UUID_B)])
+                .unwrap();
+            let auth: Arc<dyn Authenticator> = Arc::new(NaiveAuthenticator(Arc::clone(&users)));
+            let dns_cache = dns_cache_rs::DnsCache::new();
+            let server = Arc::new(
+                Server::builder()
+                    .authenticator(Arc::clone(&auth))
+                    .stats(Arc::new(NoopStats))
+                    .router(Arc::new(DirectRouter::with_cache(false, dns_cache.clone())))
+                    .conn_config(crate::config::ConnConfig {
+                        // Far beyond the waits below: a tunnel that ends
+                        // within them was kicked.
+                        idle_timeout: Duration::from_secs(120),
+                        uplink_only_timeout: Duration::from_secs(2),
+                        downlink_only_timeout: Duration::from_secs(2),
+                        connect_timeout: Duration::from_secs(1),
+                        request_timeout: Duration::from_secs(5),
+                        tls_handshake_timeout: Duration::from_secs(10),
+                        buffer_size: 32 * 1024,
+                        tcp_backlog: 1024,
+                        tcp_nodelay: true,
+                        max_connections: 64,
+                    })
+                    .dns_cache(dns_cache)
+                    .build(),
+            );
+            let kick = revocation_kicker(server.conn_manager.clone(), auth);
+
+            let port = std::net::UdpSocket::bind("[::]:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port();
+            let cfg = crate::config::ServerConfig {
+                port,
+                cert: Some(cert_file.path().to_path_buf()),
+                key: Some(key_file.path().to_path_buf()),
+                acl_conf_file: None,
+                data_dir: std::path::PathBuf::from("/tmp"),
+                block_private_ip: false,
+                congestion_control: CongestionControl::Cubic,
+            };
+            let server_task = tokio::spawn({
+                let server = Arc::clone(&server);
+                async move {
+                    let _ = run_h3_server_quiche(server, &cfg).await;
+                }
+            });
+
+            let echo = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let echo_port = echo.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                while let Ok((mut stream, _)) = echo.accept().await {
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 1024];
+                        while let Ok(n) = stream.read(&mut buf).await {
+                            if n == 0 || stream.write_all(&buf[..n]).await.is_err() {
+                                break;
+                            }
+                        }
+                    });
+                }
+            });
+
+            let addr: std::net::SocketAddr = format!("[::1]:{port}").parse().unwrap();
+            let client_a = h3_client(cert_der.clone(), addr).await;
+            let client_b = h3_client(cert_der, addr).await;
+            let mut a_old = h3_open(&client_a, echo_port, UUID_A).await;
+            let mut b = h3_open(&client_b, echo_port, UUID_B).await;
+            h3_wait_for_tunnels(&server, 2).await;
+            // Idle: nothing in flight.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+
+            // The update is installed; its kick has not run yet.
+            let (diff, renewed_uuid) = match revocation {
+                "removed" => (users.update(&[panel_user(2, UUID_B)]), UUID_A),
+                "uuid changed" => (
+                    users.update(&[panel_user(1, UUID_A2), panel_user(2, UUID_B)]),
+                    UUID_A2,
+                ),
+                "removed and added back" => (
+                    users.update_with_removals(
+                        &[panel_user(1, UUID_A), panel_user(2, UUID_B)],
+                        &[1],
+                    ),
+                    UUID_A,
+                ),
+                other => panic!("unknown revocation {other}"),
+            };
+            let diff = diff.unwrap();
+            assert_eq!(diff.revoked_ids, [1], "{revocation}");
+            if revocation != "removed and added back" {
+                let (status, _) =
+                    h3_connect_as(&client_a, &format!("127.0.0.1:{echo_port}"), UUID_A).await;
+                assert_eq!(
+                    status,
+                    http::StatusCode::PROXY_AUTHENTICATION_REQUIRED,
+                    "{revocation}"
+                );
+            }
+            if revocation == "removed" {
+                // Back with its UUID, in a later update that revokes nothing.
+                let readded = users
+                    .update(&[panel_user(1, UUID_A), panel_user(2, UUID_B)])
+                    .unwrap();
+                assert!(readded.revoked_ids.is_empty());
+            }
+            let mut a_renewed = h3_open(&client_a, echo_port, renewed_uuid).await;
+
+            // The kick runs late, after the renewed tunnel registered.
+            kick(diff.clone());
+            assert!(
+                h3_ends_within(&mut a_old, Duration::from_secs(5)).await,
+                "{revocation}: the idle tunnel went on"
+            );
+            h3_wait_for_tunnels(&server, 2).await;
+            h3_round_trip(&mut b).await;
+            h3_round_trip(&mut a_renewed).await;
+
+            // The same kick again changes nothing.
+            kick(diff);
+            h3_round_trip(&mut b).await;
+            h3_round_trip(&mut a_renewed).await;
+            assert_eq!(server.conn_manager.connection_count(), 2);
+            server_task.abort();
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn quiche_h3_removing_a_user_ends_its_idle_tunnel() {
+            h3_revocation_ends_only_the_revoked_tunnels("removed").await;
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn quiche_h3_changing_a_uuid_ends_the_old_credentials_idle_tunnel() {
+            h3_revocation_ends_only_the_revoked_tunnels("uuid changed").await;
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn quiche_h3_removing_and_readding_a_user_with_its_uuid_ends_its_idle_tunnel() {
+            h3_revocation_ends_only_the_revoked_tunnels("removed and added back").await;
+        }
     }
 }

@@ -33,13 +33,27 @@ use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
 use crate::business::{
-    ApiManager, BackgroundTasks, NaiveAuthenticator, NaiveStatsCollector, NaiveUserManager,
-    NodeType, PanelApi, PanelConfig, PanelStatsCollector, TaskConfig,
+    revocation_kicker, ApiManager, BackgroundTasks, NaiveAuthenticator, NaiveStatsCollector,
+    NaiveUserManager, NodeType, PanelApi, PanelConfig, PanelStatsCollector, TaskConfig,
 };
 use crate::core::{hooks, ConnectionManager, Server};
 use dns_cache_rs::DnsCache;
 use panel_connect_rpc::agent_token_from_env;
 use panel_core::BackgroundTasksHandle;
+
+/// Fetches the initial user list and installs it, returning the number of
+/// users. A missing list, or one panel-core refuses, fails startup: without
+/// a valid first list there is nothing to serve.
+async fn load_initial_users(
+    api: &(impl PanelApi + ?Sized),
+    users: &NaiveUserManager,
+) -> Result<usize> {
+    let Some(list) = api.fetch_users().await? else {
+        anyhow::bail!("the panel returned no initial user list");
+    };
+    users.init(&list)?;
+    Ok(list.len())
+}
 
 /// Build the panel client, with the node token server-agent authenticates
 /// the node by when one is configured.
@@ -207,15 +221,13 @@ async fn main() -> Result<()> {
     api_manager.initialize(naive_config.server_port).await?;
     log::info!("Node initialized");
 
-    // Fetch initial user list
-    if let Some(users) = api_manager.fetch_users().await? {
-        user_manager.init(&users);
-        log::info!(count = users.len(), "Initial users loaded");
-    }
+    let count = load_initial_users(api_manager.as_ref(), &user_manager).await?;
+    log::info!(count, "Initial users loaded");
 
     let server_config = config::ServerConfig::from_remote(&naive_config, &cli)?;
 
-    let authenticator = Arc::new(NaiveAuthenticator(Arc::clone(&user_manager)));
+    let authenticator: Arc<dyn hooks::Authenticator> =
+        Arc::new(NaiveAuthenticator(Arc::clone(&user_manager)));
     let panel_stats = Arc::new(PanelStatsCollector::new());
     let stats_collector = Arc::new(NaiveStatsCollector(Arc::clone(&panel_stats)));
 
@@ -257,7 +269,7 @@ async fn main() -> Result<()> {
     let conn_manager_for_shutdown = conn_manager.clone();
 
     let mut builder = Server::builder()
-        .authenticator(authenticator)
+        .authenticator(Arc::clone(&authenticator))
         .stats(Arc::clone(&stats_collector) as Arc<dyn core::hooks::StatsCollector>)
         .router(router)
         .conn_manager(conn_manager)
@@ -275,36 +287,14 @@ async fn main() -> Result<()> {
         heartbeat_interval: cli.heartbeat_interval,
     };
 
-    let conn_manager_for_kicks = conn_manager_for_shutdown.clone();
-    let background_tasks = BackgroundTasks::new(
+    let background_handle = start_background_tasks(
         task_config,
         Arc::clone(&api_manager),
         Arc::clone(&user_manager),
         Arc::clone(&panel_stats),
-    )
-    .on_user_diff(Arc::new(move |diff| {
-        let kick_ids: Vec<i64> = diff
-            .removed_ids
-            .iter()
-            .chain(diff.uuid_changed_ids.iter())
-            .copied()
-            .collect();
-        if !kick_ids.is_empty() {
-            let mut total_kicked = 0usize;
-            for &uid in &kick_ids {
-                total_kicked += conn_manager_for_kicks.kick_user(uid);
-            }
-            if total_kicked > 0 {
-                log::info!(
-                    kicked = total_kicked,
-                    removed = diff.removed,
-                    uuid_changed = diff.uuid_changed,
-                    "Kicked connections for removed/changed users"
-                );
-            }
-        }
-    }));
-    let background_handle = background_tasks.start();
+        conn_manager_for_shutdown.clone(),
+        authenticator,
+    );
 
     let cancel_token = CancellationToken::new();
     let signal_task = spawn_signal_task(cancel_token.clone(), wait_for_signal());
@@ -327,6 +317,23 @@ async fn main() -> Result<()> {
         api_manager.as_ref(),
     )
     .await
+}
+
+/// Starts the panel side's background tasks: user sync, traffic reports
+/// and heartbeat. Each user update that revokes credentials ends the
+/// tunnels in `connections` that authenticated with them, and only those
+/// (see [`revocation_kicker`]).
+fn start_background_tasks<A: PanelApi>(
+    config: TaskConfig,
+    api: Arc<A>,
+    users: Arc<NaiveUserManager>,
+    stats: Arc<PanelStatsCollector>,
+    connections: ConnectionManager,
+    authenticator: Arc<dyn hooks::Authenticator>,
+) -> BackgroundTasksHandle {
+    BackgroundTasks::new(config, api, users, stats)
+        .on_user_diff(revocation_kicker(connections, authenticator))
+        .start()
 }
 
 /// Waits for SIGINT or SIGTERM (Ctrl-C elsewhere), logging which came.
@@ -879,7 +886,11 @@ mod tests {
     async fn shutdown_reports_traffic_recorded_during_the_drain() {
         let agent = agent(MockPanel::default()).await;
         let peer = "192.0.2.1:40000".parse().unwrap();
-        let (conn_id, cancel) = agent.connections.register(7, peer);
+        let grant = core::Grant {
+            user_id: 7,
+            generation: 1,
+        };
+        let (conn_id, cancel) = agent.connections.register(grant, peer);
         let connections = agent.connections.clone();
         let stats = Arc::clone(&agent.stats);
         let connection = tokio::spawn(async move {
@@ -989,5 +1000,144 @@ mod tests {
         );
         assert!(cancelled, "the token was not cancelled");
         assert_eq!(calls, final_report_then_unregister());
+    }
+
+    // User sync, as `main` starts it.
+
+    /// Serves one user update, then reports nothing new.
+    struct UpdatingPanel(Mutex<Option<panel_core::UserUpdate>>);
+
+    #[async_trait::async_trait]
+    impl PanelApi for UpdatingPanel {
+        async fn initialize(&self, _port: u16) -> Result<()> {
+            Ok(())
+        }
+
+        async fn fetch_users(&self) -> Result<Option<Vec<User>>> {
+            Err(anyhow!("not used: the task fetches updates"))
+        }
+
+        async fn fetch_user_update(&self) -> Result<Option<panel_core::UserUpdate>> {
+            Ok(self.0.lock().unwrap().take())
+        }
+
+        async fn submit_traffic(&self, _data: Vec<UserTraffic>) -> Result<()> {
+            Ok(())
+        }
+
+        async fn heartbeat(&self) -> Result<()> {
+            Ok(())
+        }
+
+        async fn unregister(&self) -> Result<()> {
+            Ok(())
+        }
+
+        async fn fetch_config(&self) -> Result<NodeConfigEnum> {
+            Err(anyhow!("not used"))
+        }
+    }
+
+    /// The panel removes user 1 and adds it back with the same UUID in one
+    /// response: the user sync `main` starts ends user 1's tunnel, which
+    /// authenticated before, and leaves user 2's.
+    #[tokio::test]
+    async fn user_sync_ends_the_tunnels_of_a_user_removed_and_added_back() {
+        use crate::core::hooks::Authenticator as _;
+        let user = |id: i64, uuid: &str| User {
+            id,
+            uuid: uuid.to_string(),
+        };
+        let users = Arc::new(NaiveUserManager::new(|uuid: &str| uuid.to_string()));
+        users.init(&[user(1, "uuid-a"), user(2, "uuid-b")]).unwrap();
+        let auth = Arc::new(NaiveAuthenticator(Arc::clone(&users)));
+        let connections = ConnectionManager::new();
+        let peer = "192.0.2.1:40000".parse().unwrap();
+        let (_, revoked) = connections.register(auth.authenticate_grant("uuid-a").unwrap(), peer);
+        let (_, other) = connections.register(auth.authenticate_grant("uuid-b").unwrap(), peer);
+
+        let panel = Arc::new(UpdatingPanel(Mutex::new(Some(panel_core::UserUpdate {
+            users: vec![user(1, "uuid-a"), user(2, "uuid-b")],
+            removed_ids: vec![1],
+        }))));
+        let hour = Duration::from_secs(3600);
+        let background = start_background_tasks(
+            TaskConfig::new(hour, hour, hour),
+            panel,
+            users,
+            Arc::new(PanelStatsCollector::new()),
+            connections.clone(),
+            auth.clone(),
+        );
+        tokio::time::timeout(Duration::from_secs(5), revoked.cancelled())
+            .await
+            .expect("the tunnel of the revoked grant was not kicked");
+        assert!(!other.is_cancelled());
+        // A tunnel that authenticates now holds the new grant.
+        assert!(auth.is_current(auth.authenticate_grant("uuid-a").unwrap()));
+        background.shutdown().await;
+        assert!(!other.is_cancelled());
+    }
+
+    /// Serves one fixed initial user list.
+    struct InitialPanel(Option<Vec<User>>);
+
+    #[async_trait::async_trait]
+    impl PanelApi for InitialPanel {
+        async fn initialize(&self, _port: u16) -> Result<()> {
+            Ok(())
+        }
+
+        async fn fetch_users(&self) -> Result<Option<Vec<User>>> {
+            Ok(self.0.clone())
+        }
+
+        async fn submit_traffic(&self, _data: Vec<UserTraffic>) -> Result<()> {
+            Ok(())
+        }
+
+        async fn heartbeat(&self) -> Result<()> {
+            Ok(())
+        }
+
+        async fn unregister(&self) -> Result<()> {
+            Ok(())
+        }
+
+        async fn fetch_config(&self) -> Result<NodeConfigEnum> {
+            Err(anyhow!("not used"))
+        }
+    }
+
+    /// Startup fails, installing nothing and showing no UUID, when the
+    /// panel sends no initial list or one panel-core refuses; a valid list
+    /// is installed.
+    #[tokio::test]
+    async fn a_missing_or_invalid_initial_user_list_fails_startup() {
+        const A: &str = "11111111-1111-1111-1111-111111111111";
+        const B: &str = "22222222-2222-2222-2222-222222222222";
+        let user = |id: i64, uuid: &str| User {
+            id,
+            uuid: uuid.to_string(),
+        };
+        let users = NaiveUserManager::new(|uuid: &str| uuid.to_string());
+        let cases = [
+            None,
+            Some(vec![user(1, A), user(1, B)]),
+            Some(vec![user(1, A), user(2, A)]),
+            Some(vec![user(1, A), user(2, "")]),
+            Some(vec![user(-1, A)]),
+        ];
+        for list in cases {
+            let error = load_initial_users(&InitialPanel(list.clone()), &users)
+                .await
+                .expect_err("startup accepted the list");
+            let shown = format!("{error:#}");
+            assert!(!shown.contains(A) && !shown.contains(B), "{shown}");
+            assert_eq!(users.user_count(), 0, "{list:?}");
+        }
+        let panel = InitialPanel(Some(vec![user(1, A), user(2, B)]));
+        assert_eq!(load_initial_users(&panel, &users).await.unwrap(), 2);
+        assert_eq!(users.authenticate(&A.to_string()), Some(1));
     }
 }

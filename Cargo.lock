@@ -2549,7 +2549,7 @@ dependencies = [
 [[package]]
 name = "panel-connect-rpc"
 version = "0.1.22"
-source = "git+https://github.com/v2-open/server-panel-rs?rev=2377d82c2bb70c97f7f19cc16f50fb03444e9032#2377d82c2bb70c97f7f19cc16f50fb03444e9032"
+source = "git+https://github.com/v2-open/server-panel-rs?rev=c73c97c54bd61dd2d01f4f8cb3005035e67ac7b6#c73c97c54bd61dd2d01f4f8cb3005035e67ac7b6"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2569,7 +2569,7 @@ dependencies = [
 [[package]]
 name = "panel-core"
 version = "0.1.22"
-source = "git+https://github.com/v2-open/server-panel-rs?rev=2377d82c2bb70c97f7f19cc16f50fb03444e9032#2377d82c2bb70c97f7f19cc16f50fb03444e9032"
+source = "git+https://github.com/v2-open/server-panel-rs?rev=c73c97c54bd61dd2d01f4f8cb3005035e67ac7b6#c73c97c54bd61dd2d01f4f8cb3005035e67ac7b6"
 dependencies = [
  "anyhow",
  "arc-swap",

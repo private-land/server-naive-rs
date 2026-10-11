@@ -8,11 +8,49 @@ use std::sync::Arc;
 
 pub type UserId = i64;
 
+/// What a credential authenticated as: the user, and the generation of that
+/// user's credential when it did.
+///
+/// A tunnel keeps the grant it authenticated with. The generation changes
+/// whenever the user's credential is revoked (the user removed, its UUID
+/// changed, or removed and added back, even with the same UUID): a tunnel
+/// whose grant is no longer [current](Authenticator::is_current) belongs to
+/// a revoked credential and ends, while tunnels that authenticated after the
+/// revocation hold the new generation and stay. The generation is only
+/// compared, never reported: stats, logs and panel reports use the user ID.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Grant {
+    pub user_id: UserId,
+    pub generation: u64,
+}
+
 /// Authenticator trait — synchronous for lock-free lookup on the hot path.
 ///
 /// For Naive, the credential is the password from HTTP Basic Auth (UUID string).
 pub trait Authenticator: Send + Sync {
     fn authenticate(&self, credential: &str) -> Option<UserId>;
+
+    /// Authenticates `credential` and returns the grant its tunnel keeps.
+    ///
+    /// The default is for an authenticator that does not track revocations:
+    /// the user [`authenticate`](Self::authenticate) finds, at generation 0.
+    fn authenticate_grant(&self, credential: &str) -> Option<Grant> {
+        self.authenticate(credential).map(|user_id| Grant {
+            user_id,
+            generation: 0,
+        })
+    }
+
+    /// Whether `grant` is still its user's current credential: false once
+    /// the credential it came from was revoked.
+    ///
+    /// The default (no revocation tracking) keeps every grant current; an
+    /// authenticator whose users can be revoked must override it, or its
+    /// tunnels outlive their credential.
+    fn is_current(&self, grant: Grant) -> bool {
+        let _ = grant;
+        true
+    }
 }
 
 pub trait StatsCollector: Send + Sync {

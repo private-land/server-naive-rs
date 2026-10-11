@@ -16,7 +16,7 @@
 
 use crate::acl;
 use crate::connection_log::ConnectionLog;
-use crate::core::{copy_bidirectional_with_stats, hooks, Address, Server, UserId};
+use crate::core::{copy_bidirectional_with_stats, hooks, Address, Grant, Server, UserId};
 use crate::logger::log;
 use crate::transport::pingora_session::{run_session_bridge, BRIDGE_BUF};
 use crate::transport::quiche_stream::{H3StreamReader, H3StreamWriter};
@@ -148,8 +148,9 @@ pub async fn process_h2_request_pingora(
             return Err(e);
         }
     };
-    let user_id = match server.authenticator.authenticate(&credential) {
-        Some(id) => id,
+    // The grant, not just the user: the tunnel ends once it is revoked.
+    let grant = match server.authenticator.authenticate_grant(&credential) {
+        Some(grant) => grant,
         None => {
             log::authentication(peer_addr, false);
             send_pingora_status(session, 407).await;
@@ -157,7 +158,7 @@ pub async fn process_h2_request_pingora(
         }
     };
     log::authentication(peer_addr, true);
-    log::debug!(peer = %peer_addr, user_id = user_id, target = %target, "H2-pingora CONNECT authenticated");
+    log::debug!(peer = %peer_addr, user_id = grant.user_id, target = %target, "H2-pingora CONNECT authenticated");
 
     // Route the connection.
     let Some(tunnel) = route_tunnel(&server, &target).await else {
@@ -208,8 +209,7 @@ pub async fn process_h2_request_pingora(
             padded,
             target,
             peer_addr,
-            user_id,
-            &credential,
+            grant,
             tunnel,
             "h2",
         )
@@ -323,8 +323,9 @@ pub async fn process_h3_request_quiche(
         }
     };
 
-    let user_id = match server.authenticator.authenticate(&credential) {
-        Some(id) => id,
+    // The grant, not just the user: the tunnel ends once it is revoked.
+    let grant = match server.authenticator.authenticate_grant(&credential) {
+        Some(grant) => grant,
         None => {
             log::authentication(peer_addr, false);
             send_status(&mut frame_sender, b"407").await;
@@ -332,7 +333,7 @@ pub async fn process_h3_request_quiche(
         }
     };
     log::authentication(peer_addr, true);
-    log::debug!(peer = %peer_addr, user_id = user_id, target = %target, "H3-quiche CONNECT authenticated");
+    log::debug!(peer = %peer_addr, user_id = grant.user_id, target = %target, "H3-quiche CONNECT authenticated");
 
     let Some(tunnel) = route_tunnel(server, &target).await else {
         log::debug!(peer = %peer_addr, target = %target, "H3-quiche connection rejected");
@@ -361,17 +362,7 @@ pub async fn process_h3_request_quiche(
     let combined = tokio::io::join(reader, writer);
     let padded = NaivePaddedTransport::new(combined);
 
-    process_tunnel(
-        server,
-        padded,
-        target,
-        peer_addr,
-        user_id,
-        &credential,
-        tunnel,
-        "h3",
-    )
-    .await
+    process_tunnel(server, padded, target, peer_addr, grant, tunnel, "h3").await
 }
 
 // ── Shared tunnel logic ───────────────────────────────────────────────────────
@@ -401,34 +392,34 @@ async fn route_tunnel(server: &Server, target: &Address) -> Option<Tunnel> {
 }
 
 /// Common post-auth tunnel processing (works for both H2 and H3).
-/// `credential` is what authenticated `user_id`; `transport` is `"h2"` or
+/// `grant` is what the request authenticated with; `transport` is `"h2"` or
 /// `"h3"`, for connection logs.
-#[allow(clippy::too_many_arguments)]
 async fn process_tunnel<T>(
     server: &Server,
     mut padded: NaivePaddedTransport<T>,
     target: Address,
     peer_addr: SocketAddr,
-    user_id: UserId,
-    credential: &str,
+    grant: Grant,
     tunnel: Tunnel,
     transport: &'static str,
 ) -> Result<()>
 where
     T: tokio::io::AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    // Register connection for tracking and kick capability.
-    let (conn_id, cancel_token) = server.conn_manager.register(user_id, peer_addr);
+    let user_id = grant.user_id;
+    // Register the tunnel with its grant, so that a revocation of that
+    // grant kicks it.
+    let (conn_id, cancel_token) = server.conn_manager.register(grant, peer_addr);
     let _guard = scopeguard::guard((), |_| {
         server.conn_manager.unregister(conn_id);
         log::debug!(conn_id = conn_id, "Connection unregistered");
     });
-    // The panel updates its users before it kicks the removed ones, so a
-    // request authenticated just before an update can register just after
-    // its kick. Authenticating again, now that a kick would reach this
-    // tunnel, closes that gap.
-    if server.authenticator.authenticate(credential) != Some(user_id) {
-        log::debug!(peer = %peer_addr, user_id = user_id, "Tunnel dropped: user removed or changed during setup");
+    // panel-core installs a user update before it kicks what the update
+    // revoked, so a request authenticated just before an update can register
+    // just after its kick. Checking the grant again, now that a kick would
+    // reach this tunnel, closes that gap.
+    if !server.authenticator.is_current(grant) {
+        log::debug!(peer = %peer_addr, user_id = user_id, "Tunnel dropped: credential revoked during setup");
         return Ok(());
     }
     let log = ConnectionLog::new(
@@ -998,6 +989,12 @@ mod tests {
             .collect()
     }
 
+    /// The grant [`OnlyCredential`] hands out (it does not track revocations).
+    const USER_42: Grant = Grant {
+        user_id: 42,
+        generation: 0,
+    };
+
     /// Accepts exactly one credential, as user 42.
     struct OnlyCredential(&'static str);
     impl Authenticator for OnlyCredential {
@@ -1064,8 +1061,7 @@ mod tests {
             NaivePaddedTransport::new(io),
             target,
             PEER.parse().unwrap(),
-            42,
-            TEST_UUID,
+            USER_42,
             Tunnel::Tcp(outbound),
             transport,
         );
@@ -1090,8 +1086,7 @@ mod tests {
             NaivePaddedTransport::new(io),
             target,
             PEER.parse().unwrap(),
-            42,
-            TEST_UUID,
+            USER_42,
             Tunnel::Tcp(outbound),
             transport,
         );
@@ -1419,53 +1414,143 @@ mod tests {
         .await;
     }
 
-    /// A user removed (or whose UUID changed) after its request was
-    /// authenticated, but before its tunnel was registered, missed the kick:
-    /// the tunnel authenticates again once registered, and ends before
-    /// reaching its target, TCP and UoT alike.
+    /// A request authenticated just before an update revoked its user (the
+    /// user removed, its UUID changed, or removed and added back with the
+    /// same UUID) registers its tunnel after the update's kick ran, so the
+    /// kick missed it: the tunnel checks its grant once registered and ends
+    /// before reaching its target, TCP and UoT alike. A request authenticated
+    /// after the update goes on.
     #[tokio::test]
-    async fn test_user_removed_during_setup_gets_no_tunnel() {
+    async fn test_user_revoked_during_setup_gets_no_tunnel() {
+        use crate::business::{revocation_kicker, NaiveAuthenticator, NaiveUserManager};
+        use panel_core::User;
+
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let target_port = listener.local_addr().unwrap().port();
-        let (_output, _writer, sink, _guard) = log_capture();
-        // The credential no longer authenticates: the panel removed it.
-        let server = log_test_server(sink, "a-newer-credential", Duration::from_secs(2));
-        for (name, target, tunnel) in [
-            (
-                "tcp",
-                Address::IPv4([127, 0, 0, 1], target_port),
-                Tunnel::Tcp(OutboundType::Direct {
-                    resolved: None,
-                    dialer: None,
-                }),
-            ),
-            (
-                "uot",
-                Address::Domain("sp.udp-over-tcp.arpa".into(), 0),
-                Tunnel::Uot(uot::UotVersion::V1),
-            ),
-        ] {
-            let (client, io) = tokio::io::duplex(64 * 1024);
-            let tunnel = process_tunnel(
-                &server,
-                NaivePaddedTransport::new(io),
-                target,
-                PEER.parse().unwrap(),
-                42,
-                TEST_UUID,
-                tunnel,
-                "h2",
-            );
-            // The client stays open: only the re-check can end the tunnel.
-            tokio::time::timeout(Duration::from_secs(2), tunnel)
-                .await
-                .unwrap_or_else(|_| panic!("{name}: the tunnel went on"))
-                .unwrap();
-            drop(client);
-            assert_eq!(server.conn_manager.connection_count(), 0, "{name}");
+        let user = |uuid: &str| User {
+            id: 42,
+            uuid: uuid.to_string(),
+        };
+        type Revoke = fn(&NaiveUserManager) -> anyhow::Result<panel_core::UserDiff>;
+        let revocations: [(&str, &str, Revoke); 3] = [
+            ("removed", TEST_UUID, |users| users.update(&[])),
+            ("uuid changed", "a-newer-credential", |users| {
+                users.update(&[User {
+                    id: 42,
+                    uuid: "a-newer-credential".to_string(),
+                }])
+            }),
+            ("removed and added back", TEST_UUID, |users| {
+                users.update_with_removals(
+                    &[User {
+                        id: 42,
+                        uuid: TEST_UUID.to_string(),
+                    }],
+                    &[42],
+                )
+            }),
+        ];
+        for (revocation, credential_after, revoke) in revocations {
+            for kind in ["tcp", "uot"] {
+                let name = format!("{revocation}, {kind}");
+                let users = Arc::new(NaiveUserManager::new(|uuid: &str| uuid.to_string()));
+                users.init(&[user(TEST_UUID)]).unwrap();
+                let auth = Arc::new(NaiveAuthenticator(Arc::clone(&users)));
+                let server = Server::builder()
+                    .authenticator(auth.clone())
+                    .stats(Arc::new(NoopStats))
+                    .router(Arc::new(RejectAll))
+                    .conn_config(test_conn_config(Duration::from_secs(2)))
+                    .dns_cache(dns_cache_rs::DnsCache::new())
+                    .build();
+                let kick = revocation_kicker(server.conn_manager.clone(), auth.clone());
+                let (target, tunnel) = if kind == "tcp" {
+                    (
+                        Address::IPv4([127, 0, 0, 1], target_port),
+                        Tunnel::Tcp(OutboundType::Direct {
+                            resolved: None,
+                            dialer: None,
+                        }),
+                    )
+                } else {
+                    (
+                        Address::Domain("sp.udp-over-tcp.arpa".into(), 0),
+                        Tunnel::Uot(uot::UotVersion::V1),
+                    )
+                };
+
+                // Authenticated, then the update and its kick, then the
+                // tunnel registers.
+                let grant = auth.authenticate_grant(TEST_UUID).expect("authenticated");
+                let diff = revoke(&users).unwrap();
+                assert_eq!(diff.revoked_ids, [42], "{name}");
+                kick(diff);
+                let (client, io) = tokio::io::duplex(64 * 1024);
+                let tunnel = process_tunnel(
+                    &server,
+                    NaivePaddedTransport::new(io),
+                    target,
+                    PEER.parse().unwrap(),
+                    grant,
+                    tunnel,
+                    "h2",
+                );
+                // The client stays open: only the check can end the tunnel.
+                tokio::time::timeout(Duration::from_secs(2), tunnel)
+                    .await
+                    .unwrap_or_else(|_| panic!("{name}: the tunnel went on"))
+                    .unwrap();
+                drop(client);
+                assert_eq!(server.conn_manager.connection_count(), 0, "{name}");
+
+                // A request that authenticates after the update is current.
+                if let Some(renewed) = auth.authenticate_grant(credential_after) {
+                    assert_eq!(renewed.user_id, 42, "{name}");
+                    assert!(auth.is_current(renewed), "{name}");
+                } else {
+                    assert_eq!(revocation, "removed");
+                }
+            }
         }
         let accepted = tokio::time::timeout(Duration::from_millis(100), listener.accept()).await;
-        assert!(accepted.is_err(), "the TCP tunnel reached its target");
+        assert!(accepted.is_err(), "a revoked TCP tunnel reached its target");
+
+        // The control: a current grant reaches the target.
+        let users = Arc::new(NaiveUserManager::new(|uuid: &str| uuid.to_string()));
+        users.init(&[user(TEST_UUID)]).unwrap();
+        let auth = Arc::new(NaiveAuthenticator(Arc::clone(&users)));
+        let server = Server::builder()
+            .authenticator(auth.clone())
+            .stats(Arc::new(NoopStats))
+            .router(Arc::new(RejectAll))
+            .conn_config(test_conn_config(Duration::from_secs(2)))
+            .dns_cache(dns_cache_rs::DnsCache::new())
+            .build();
+        let grant = auth.authenticate_grant(TEST_UUID).expect("authenticated");
+        let (client, io) = tokio::io::duplex(64 * 1024);
+        let tunnel = process_tunnel(
+            &server,
+            NaivePaddedTransport::new(io),
+            Address::IPv4([127, 0, 0, 1], target_port),
+            PEER.parse().unwrap(),
+            grant,
+            Tunnel::Tcp(OutboundType::Direct {
+                resolved: None,
+                dialer: None,
+            }),
+            "h2",
+        );
+        let accept = async {
+            let accepted = tokio::time::timeout(Duration::from_secs(5), listener.accept()).await;
+            assert!(
+                accepted.is_ok(),
+                "a current tunnel did not reach its target"
+            );
+            drop(client);
+        };
+        let (result, ()) = tokio::join!(tunnel, accept);
+        result.unwrap();
+        assert_eq!(server.conn_manager.connection_count(), 0);
     }
 
     /// A kick that lands while the outbound is still dialing ends the
@@ -1482,14 +1567,13 @@ mod tests {
             NaivePaddedTransport::new(io),
             Address::Domain("unresolved.invalid".into(), 443),
             PEER.parse().unwrap(),
-            42,
-            TEST_UUID,
+            USER_42,
             Tunnel::Tcp(http_proxy(silent_proxy)),
             "h2",
         );
         let kick = async {
             tokio::time::sleep(Duration::from_millis(100)).await;
-            assert_eq!(server.conn_manager.kick_user(42), 1);
+            assert_eq!(server.conn_manager.kick_stale(42, |_| false), 1);
         };
         let (result, ()) =
             tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(tunnel, kick) })

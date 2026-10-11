@@ -911,7 +911,7 @@ mod tests {
             let limit = if end == TargetEnd::Close {
                 idle + Duration::from_secs(3)
             } else {
-                assert_eq!(conn_manager.kick_user(1), 1, "{end:?}");
+                assert_eq!(conn_manager.kick_stale(1, |_| false), 1, "{end:?}");
                 Duration::from_secs(3)
             };
             // Keep reading, never finishing the request.
@@ -960,7 +960,7 @@ mod tests {
                 .expect("body error");
             taken += chunk.len();
         }
-        assert_eq!(conn_manager.kick_user(1), 1);
+        assert_eq!(conn_manager.kick_stale(1, |_| false), 1);
         // An error reset: the response was cut short, not ended.
         let reason = stream_reset(&mut send_stream, Duration::from_secs(20)).await;
         assert_eq!(reason, Some(h2::Reason::INTERNAL_ERROR));
@@ -986,6 +986,310 @@ mod tests {
             )
             .expect("send ping");
         assert_eq!(read_padded(&mut body, 4).await, b"ping");
+    }
+
+    // ── Revocation, end to end ───────────────────────────────────────────
+    //
+    // A real NaiveUserManager behind the server, updated the way panel-core
+    // updates it (install the list, then call `on_user_diff` with the diff),
+    // with the callback main.rs installs.
+
+    /// How a test revokes user 1's credential.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Revocation {
+        /// The panel removes the user.
+        Removed,
+        /// The user's UUID changes.
+        UuidChanged,
+        /// The panel removes the user and adds it back, with the same UUID,
+        /// in one update.
+        RemovedAndReadded,
+    }
+
+    const UUID_A: &str = "00000000-0000-4000-8000-00000000000a";
+    const UUID_A2: &str = "00000000-0000-4000-8000-0000000000a2";
+    const UUID_B: &str = "00000000-0000-4000-8000-00000000000b";
+
+    fn panel_user(id: i64, uuid: &str) -> panel_core::User {
+        panel_core::User {
+            id,
+            uuid: uuid.to_string(),
+        }
+    }
+
+    /// A pingora server authenticating against `users`, routing direct to
+    /// loopback targets (TCP and UDP), with an idle timeout far beyond the
+    /// tests' waits: a tunnel that ends within them was kicked.
+    fn spawn_revocable_server(
+        users: &Arc<crate::business::NaiveUserManager>,
+        port: u16,
+        cert: &Path,
+        key: &Path,
+    ) -> (Arc<Server>, Arc<dyn Fn(panel_core::UserDiff) + Send + Sync>) {
+        use crate::business::{revocation_kicker, NaiveAuthenticator};
+        let auth: Arc<dyn Authenticator> = Arc::new(NaiveAuthenticator(Arc::clone(users)));
+        let dns_cache = dns_cache_rs::DnsCache::new();
+        let server = Arc::new(
+            Server::builder()
+                .authenticator(Arc::clone(&auth))
+                .stats(Arc::new(NoopStats))
+                .router(Arc::new(DirectRouter::with_cache(false, dns_cache.clone())))
+                .conn_config(ConnConfig {
+                    idle_timeout: Duration::from_secs(120),
+                    ..test_conn_config()
+                })
+                .dns_cache(dns_cache)
+                .build(),
+        );
+        let kick = revocation_kicker(server.conn_manager.clone(), auth);
+        let cfg = make_test_server_config(port, cert, key);
+        let _pingora_thread = spawn_pingora(Arc::clone(&server), cfg, CancellationToken::new());
+        (server, kick)
+    }
+
+    /// A TCP target that echoes every connection.
+    async fn spawn_tcp_echo() -> u16 {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    while let Ok(n) = stream.read(&mut buf).await {
+                        if n == 0 || stream.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        port
+    }
+
+    /// A UDP target that echoes every datagram.
+    async fn spawn_udp_echo() -> u16 {
+        let echo = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = echo.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            while let Ok((n, from)) = echo.recv_from(&mut buf).await {
+                let _ = echo.send_to(&buf[..n], from).await;
+            }
+        });
+        port
+    }
+
+    /// A CONNECT to `authority` as the user of `uuid`; the response status,
+    /// and the tunnel's streams.
+    async fn connect_as(
+        client: &h2::client::SendRequest<bytes::Bytes>,
+        authority: &str,
+        uuid: &str,
+    ) -> (
+        http::StatusCode,
+        h2::RecvStream,
+        h2::SendStream<bytes::Bytes>,
+    ) {
+        use base64::Engine as _;
+        let credential = base64::engine::general_purpose::STANDARD.encode(format!("user:{uuid}"));
+        let req = http::Request::builder()
+            .method(http::Method::CONNECT)
+            .uri(authority)
+            .header("padding", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+            .header("proxy-authorization", format!("Basic {credential}"))
+            .body(())
+            .unwrap();
+        let mut client = client.clone().ready().await.expect("h2 ready");
+        let (resp_fut, send_stream) = client.send_request(req, false).expect("send_request");
+        let resp = tokio::time::timeout(Duration::from_secs(5), resp_fut)
+            .await
+            .expect("recv_response timeout")
+            .expect("recv_response error");
+        (resp.status(), resp.into_body(), send_stream)
+    }
+
+    /// An open TCP tunnel to an echo target.
+    struct TcpTunnel {
+        body: h2::RecvStream,
+        send: h2::SendStream<bytes::Bytes>,
+    }
+
+    impl TcpTunnel {
+        /// Opens one as the user of `uuid`, and checks it relays.
+        async fn open(
+            client: &h2::client::SendRequest<bytes::Bytes>,
+            echo_port: u16,
+            uuid: &str,
+        ) -> Self {
+            let (status, body, send) =
+                connect_as(client, &format!("127.0.0.1:{echo_port}"), uuid).await;
+            assert_eq!(status, http::StatusCode::OK);
+            let mut tunnel = Self { body, send };
+            tunnel.round_trip().await;
+            tunnel
+        }
+
+        /// One echo round trip (in a naive padding frame).
+        async fn round_trip(&mut self) {
+            self.send
+                .send_data(
+                    bytes::Bytes::from_static(&[0, 4, 0, b'p', b'i', b'n', b'g']),
+                    false,
+                )
+                .expect("send ping");
+            assert_eq!(read_padded(&mut self.body, 4).await, b"ping");
+        }
+    }
+
+    /// Opens a UoT tunnel (v2, per-packet) as the user of `uuid`, and checks
+    /// one datagram comes back from the echo.
+    async fn open_uot(
+        client: &h2::client::SendRequest<bytes::Bytes>,
+        udp_echo_port: u16,
+        uuid: &str,
+    ) -> (h2::RecvStream, h2::SendStream<bytes::Bytes>) {
+        let (status, mut body, mut send) =
+            connect_as(client, "sp.v2.udp-over-tcp.arpa:0", uuid).await;
+        assert_eq!(status, http::StatusCode::OK);
+        let port = udp_echo_port.to_be_bytes();
+        let mut data = vec![0x00, 0x01, 127, 0, 0, 1, port[0], port[1]];
+        data.extend_from_slice(&[0x00, 127, 0, 0, 1, port[0], port[1], 0, 4]);
+        data.extend_from_slice(b"ping");
+        let mut frame = (data.len() as u16).to_be_bytes().to_vec();
+        frame.push(0);
+        frame.extend_from_slice(&data);
+        send.send_data(bytes::Bytes::from(frame), false)
+            .expect("send datagram");
+        let mut expected = vec![0x00, 127, 0, 0, 1, port[0], port[1], 0, 4];
+        expected.extend_from_slice(b"ping");
+        assert_eq!(read_padded(&mut body, expected.len()).await, expected);
+        (body, send)
+    }
+
+    /// Whether the response of a tunnel ends (or its stream is reset)
+    /// within `limit`, the client still reading and never finishing its
+    /// request.
+    async fn ends_within(body: &mut h2::RecvStream, limit: Duration) -> bool {
+        let end = async {
+            while let Some(Ok(chunk)) = body.data().await {
+                let _ = body.flow_control().release_capacity(chunk.len());
+            }
+        };
+        tokio::time::timeout(limit, end).await.is_ok()
+    }
+
+    /// Waits until `count` tunnels are registered.
+    async fn wait_for_tunnels(server: &Server, count: usize) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while server.conn_manager.connection_count() != count {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{} tunnels registered, not {count}",
+                server.conn_manager.connection_count()
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// Revoking user 1 (as `revocation` says) ends its established, idle
+    /// tunnels, TCP and UDP-over-TCP, at once; user 2's tunnel stays. A
+    /// tunnel user 1 opens after the renewal, before the kick runs, survives
+    /// that late kick and a repeated one; the revoked credential no longer
+    /// opens tunnels.
+    async fn revocation_ends_only_the_revoked_tunnels(revocation: Revocation) {
+        install_crypto();
+        let (cert_file, key_file, cert_der) = gen_cert_files();
+        let port = pre_bind_port();
+        let users = Arc::new(crate::business::NaiveUserManager::new(|uuid: &str| {
+            uuid.to_string()
+        }));
+        users
+            .init(&[panel_user(1, UUID_A), panel_user(2, UUID_B)])
+            .unwrap();
+        let (server, kick) =
+            spawn_revocable_server(&users, port, cert_file.path(), key_file.path());
+        wait_for_port(port, Duration::from_secs(10)).await;
+        let echo = spawn_tcp_echo().await;
+        let udp_echo = spawn_udp_echo().await;
+        let client_a = h2_client(port, cert_der.clone()).await;
+        let client_b = h2_client(port, cert_der).await;
+
+        let mut a_tcp = TcpTunnel::open(&client_a, echo, UUID_A).await;
+        let (mut a_uot, _a_uot_send) = open_uot(&client_a, udp_echo, UUID_A).await;
+        let mut b_tcp = TcpTunnel::open(&client_b, echo, UUID_B).await;
+        wait_for_tunnels(&server, 3).await;
+        // Idle: nothing in flight on any tunnel.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        // The update is installed; its kick has not run yet.
+        let (diff, renewed_uuid) = match revocation {
+            Revocation::Removed => (users.update(&[panel_user(2, UUID_B)]), UUID_A),
+            Revocation::UuidChanged => (
+                users.update(&[panel_user(1, UUID_A2), panel_user(2, UUID_B)]),
+                UUID_A2,
+            ),
+            Revocation::RemovedAndReadded => (
+                users.update_with_removals(&[panel_user(1, UUID_A), panel_user(2, UUID_B)], &[1]),
+                UUID_A,
+            ),
+        };
+        let diff = diff.unwrap();
+        assert_eq!(diff.revoked_ids, [1], "{revocation:?}");
+        if revocation != Revocation::RemovedAndReadded {
+            let (status, _, _) = connect_as(&client_a, &format!("127.0.0.1:{echo}"), UUID_A).await;
+            assert_eq!(
+                status,
+                http::StatusCode::PROXY_AUTHENTICATION_REQUIRED,
+                "{revocation:?}"
+            );
+        }
+        if revocation == Revocation::Removed {
+            // Renewed: back with its UUID, in a later update that revokes
+            // nothing (so it has no kick of its own).
+            let readded = users
+                .update(&[panel_user(1, UUID_A), panel_user(2, UUID_B)])
+                .unwrap();
+            assert!(readded.revoked_ids.is_empty());
+        }
+        let mut a_renewed = TcpTunnel::open(&client_a, echo, renewed_uuid).await;
+
+        // The kick runs late, after the renewed tunnel registered.
+        kick(diff.clone());
+        assert!(
+            ends_within(&mut a_tcp.body, Duration::from_secs(5)).await,
+            "{revocation:?}: the idle TCP tunnel went on"
+        );
+        assert!(
+            ends_within(&mut a_uot, Duration::from_secs(5)).await,
+            "{revocation:?}: the idle UoT tunnel went on"
+        );
+        wait_for_tunnels(&server, 2).await;
+        b_tcp.round_trip().await;
+        a_renewed.round_trip().await;
+
+        // The same kick again changes nothing.
+        kick(diff);
+        b_tcp.round_trip().await;
+        a_renewed.round_trip().await;
+        assert!(!ends_within(&mut a_renewed.body, Duration::from_millis(200)).await);
+        assert!(!ends_within(&mut b_tcp.body, Duration::from_millis(200)).await);
+        assert_eq!(server.conn_manager.connection_count(), 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pingora_h2_removing_a_user_ends_its_idle_tunnels() {
+        revocation_ends_only_the_revoked_tunnels(Revocation::Removed).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pingora_h2_changing_a_uuid_ends_the_old_credentials_idle_tunnels() {
+        revocation_ends_only_the_revoked_tunnels(Revocation::UuidChanged).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pingora_h2_removing_and_readding_a_user_with_its_uuid_ends_its_idle_tunnels() {
+        revocation_ends_only_the_revoked_tunnels(Revocation::RemovedAndReadded).await;
     }
 
     /// #3: TCP keepalive must be explicitly set so dead peers are detected
