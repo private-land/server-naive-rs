@@ -124,8 +124,16 @@ pub struct CliArgs {
     #[arg(long, env = "X_PANDA_NAIVE_ACL_CONF_FILE")]
     pub acl_conf_file: Option<PathBuf>,
 
-    /// Block connections to private/loopback IP addresses (SSRF protection)
-    #[arg(long, env = "X_PANDA_NAIVE_BLOCK_PRIVATE_IP", default_value_t = true)]
+    /// Block connections to private/loopback IP addresses (SSRF protection).
+    /// `--block_private_ip false` turns it off; the flag alone means true.
+    #[arg(
+        long,
+        env = "X_PANDA_NAIVE_BLOCK_PRIVATE_IP",
+        default_value_t = true,
+        action = clap::ArgAction::Set,
+        num_args = 0..=1,
+        default_missing_value = "true"
+    )]
     pub block_private_ip: bool,
 
     /// Force refresh geoip and geosite databases on startup
@@ -181,11 +189,15 @@ pub struct CliArgs {
     )]
     pub tcp_backlog: i32,
 
-    /// Enable TCP_NODELAY for lower latency
+    /// Enable TCP_NODELAY for lower latency. `--tcp_nodelay false` turns it
+    /// off; the flag alone means true.
     #[arg(
         long,
         env = "X_PANDA_NAIVE_TCP_NODELAY",
         default_value_t = true,
+        action = clap::ArgAction::Set,
+        num_args = 0..=1,
+        default_missing_value = "true",
         help_heading = "Performance"
     )]
     pub tcp_nodelay: bool,
@@ -858,5 +870,127 @@ mod tests {
         for invalid in ["0", "257"] {
             assert!(parse("30s", invalid).is_err(), "capacity {invalid}");
         }
+    }
+
+    // ── Boolean flags that default to true ──────────────────────────────────
+
+    /// The boolean flags that default to true, by name.
+    const ON_BY_DEFAULT: [(&str, &str); 2] = [
+        ("--block_private_ip", "X_PANDA_NAIVE_BLOCK_PRIVATE_IP"),
+        ("--tcp_nodelay", "X_PANDA_NAIVE_TCP_NODELAY"),
+    ];
+
+    /// What `cli` passes on for each of `ON_BY_DEFAULT`: `block_private_ip`
+    /// to the `ServerConfig` the router is built from, `tcp_nodelay` to the
+    /// `ConnConfig` target sockets are set up with.
+    fn passed_on(cli: &CliArgs) -> [bool; 2] {
+        let remote = NaiveConfig {
+            server_port: 443,
+            network: NaiveNetwork::Tcp,
+            congestion_control: CongestionControl::Bbr,
+        };
+        let server = ServerConfig::from_remote(&remote, cli).unwrap();
+        let conn = ConnConfig::from_cli(cli, 1);
+        [server.block_private_ip, conn.tcp_nodelay]
+    }
+
+    /// Parses `--node 1` and `args`.
+    fn parse_flags(args: &[&str]) -> Result<CliArgs, clap::Error> {
+        CliArgs::try_parse_from(["agent", "--node", "1"].iter().chain(args))
+    }
+
+    /// Each flag turns off with an explicit `false` in either spelling, and
+    /// on with `true` or alone (the spelling deployed before the value could
+    /// be given); the value reaches the configuration the agent runs with.
+    #[test]
+    fn bool_flags_turn_off_and_on_from_the_command_line() {
+        for (index, (flag, _)) in ON_BY_DEFAULT.into_iter().enumerate() {
+            let eq = |value: &str| format!("{flag}={value}");
+            let cases: [(Vec<String>, bool); 5] = [
+                (vec![flag.into()], true),
+                (vec![flag.into(), "false".into()], false),
+                (vec![eq("false")], false),
+                (vec![flag.into(), "true".into()], true),
+                (vec![eq("true")], true),
+            ];
+            for (args, want) in cases {
+                let args: Vec<&str> = args.iter().map(String::as_str).collect();
+                let cli = parse_flags(&args).unwrap_or_else(|e| panic!("{args:?}: {e}"));
+                assert_eq!(passed_on(&cli)[index], want, "{args:?}");
+                // A flag before another one does not take it as its value.
+                let mut before = args.clone();
+                before.push("--log_mode");
+                before.push("info");
+                let cli = parse_flags(&before).unwrap_or_else(|e| panic!("{before:?}: {e}"));
+                assert_eq!(passed_on(&cli)[index], want, "{before:?}");
+                assert_eq!(cli.log_mode, "info", "{before:?}");
+            }
+            assert!(parse_flags(&[flag, "maybe"]).is_err(), "{flag} maybe");
+        }
+    }
+
+    /// Runs the ignored test `fixture` (its full path) alone in a child
+    /// process with each variable of `env` set, or removed for `None`, and
+    /// fails unless it passes and prints "child ok": a test never changes
+    /// this process's environment, which the others share.
+    fn run_child_with_env(fixture: &str, env: &[(&str, Option<&str>)]) {
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["--exact", fixture, "--ignored", "--nocapture"])
+            .env("NAIVE_CONFIG_CHILD", fixture)
+            .stdin(std::process::Stdio::null());
+        for &(name, value) in env {
+            match value {
+                Some(value) => command.env(name, value),
+                None => command.env_remove(name),
+            };
+        }
+        let output = command.output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("child ok"),
+            "{fixture} {env:?}: {}\n{stdout}\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    /// Whether this process is the child `run_child_with_env` started for
+    /// `fixture`.
+    fn is_child(fixture: &str) -> bool {
+        std::env::var_os("NAIVE_CONFIG_CHILD").is_some_and(|name| name == fixture)
+    }
+
+    /// Each flag is on unless its variable says false, and the command line
+    /// wins over the variable, in both directions. Each case runs in a child
+    /// process, the only one with the variables set (or removed).
+    #[test]
+    fn bool_flags_from_the_environment() {
+        for value in [None, Some("true"), Some("false")] {
+            let env: Vec<_> = ON_BY_DEFAULT.iter().map(|(_, var)| (*var, value)).collect();
+            run_child_with_env("config::tests::bool_flags_env_child", &env);
+        }
+    }
+
+    #[test]
+    #[ignore = "subprocess fixture for boolean flags from the environment"]
+    fn bool_flags_env_child() {
+        if !is_child("config::tests::bool_flags_env_child") {
+            return;
+        }
+        for (index, (flag, var)) in ON_BY_DEFAULT.into_iter().enumerate() {
+            let from_env = match std::env::var(var).ok().as_deref() {
+                None | Some("true") => true,
+                Some("false") => false,
+                Some(other) => panic!("{var}={other:?}"),
+            };
+            let on = |args: &[&str]| passed_on(&parse_flags(args).unwrap())[index];
+            assert_eq!(on(&[]), from_env, "{var}");
+            assert!(on(&[flag]), "{flag} with {var}");
+            assert!(on(&[flag, "true"]), "{flag} true with {var}");
+            assert!(!on(&[flag, "false"]), "{flag} false with {var}");
+            assert!(!on(&[&format!("{flag}=false")]), "{flag}=false with {var}");
+        }
+        println!("child ok");
     }
 }

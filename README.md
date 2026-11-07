@@ -40,7 +40,7 @@ server-naive-agent \
 | `--udp_log_capacity` | `X_PANDA_NAIVE_UDP_LOG_CAPACITY` | `16` | UoT connection logs: recently logged targets kept per tunnel (`1`–`256`) |
 | `--data_dir` | `X_PANDA_NAIVE_DATA_DIR` | `/var/lib/naive-agent-node` | State persistence directory |
 | `--acl_conf_file` | `X_PANDA_NAIVE_ACL_CONF_FILE` | — | ACL config file (.yaml) |
-| `--block_private_ip` | `X_PANDA_NAIVE_BLOCK_PRIVATE_IP` | `true` | Block private/loopback IP destinations (SSRF protection) |
+| `--block_private_ip` | `X_PANDA_NAIVE_BLOCK_PRIVATE_IP` | `true` | Block private/loopback IP destinations (SSRF protection). `--block_private_ip false` (or `=false`) turns it off; the flag alone means `true` |
 | `--refresh_geodata` | `X_PANDA_NAIVE_REFRESH_GEODATA` | `false` | Force refresh geoip/geosite databases on startup |
 | `--panel_ip_version` | `X_PANDA_NAIVE_PANEL_IP_VERSION` | `v4` | Panel connection IP version: `v4` / `v6` / `auto` |
 | `--max_connections` | `X_PANDA_NAIVE_MAX_CONNECTIONS` | `auto` | Max concurrent connections. `auto` derives a cap from system resources; pass a positive integer to override. |
@@ -52,7 +52,7 @@ server-naive-agent \
 | `--downlink_only_timeout` | `X_PANDA_NAIVE_DOWNLINK_ONLY_TIMEOUT` | `5s` | Grace period after remote closes (download EOF) |
 | `--buffer_size` | `X_PANDA_NAIVE_BUFFER_SIZE` | `32768` | Relay buffer size in bytes |
 | `--tcp_backlog` | `X_PANDA_NAIVE_TCP_BACKLOG` | `1024` | TCP listen backlog |
-| `--tcp_nodelay` | `X_PANDA_NAIVE_TCP_NODELAY` | `true` | Enable TCP_NODELAY |
+| `--tcp_nodelay` | `X_PANDA_NAIVE_TCP_NODELAY` | `true` | Enable TCP_NODELAY. `--tcp_nodelay false` (or `=false`) turns it off; the flag alone means `true` |
 | `--fetch_users_interval` | `X_PANDA_NAIVE_FETCH_USERS_INTERVAL` | `60s` | User sync interval |
 | `--report_traffics_interval` | `X_PANDA_NAIVE_REPORT_TRAFFICS_INTERVAL` | `100s` | Traffic report interval |
 | `--heartbeat_interval` | `X_PANDA_NAIVE_HEARTBEAT_INTERVAL` | `180s` | Heartbeat interval |
