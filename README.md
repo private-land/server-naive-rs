@@ -79,7 +79,8 @@ Clients carry UDP over a CONNECT tunnel to the magic address `sp.v2.udp-over-tcp
 
 - ACL rules match it as UDP (so `reject(all, udp/443)` applies), and `--block_private_ip` rejects private, loopback, link-local and multicast addresses in every spelling: IPv4, IPv6, IPv4-mapped IPv6 (`::ffff:127.0.0.1`), `::`, a name that resolves to one, an IP sent as a name.
 - A datagram goes only to the address its route checked: the router's resolved address for a name (no second lookup), or the IP itself. An IPv4-mapped address (for TCP CONNECT targets too) is judged by IPv4 ACL rules, and goes out as IPv4.
-- UDP through a SOCKS5 or HTTP outbound is not supported: a target routed to one is dropped like a rejected one (a QUIC client then falls back to TCP, which uses the proxy). A `direct` outbound's dialing options (bind address or device, IP mode, TCP options) do not apply to UDP.
+- UDP through a SOCKS5 or HTTP outbound is not supported: a target routed to one is dropped like a rejected one (a QUIC client then falls back to TCP, which uses the proxy).
+- A `direct` outbound with `bindDevice`, `bindIPv4`, `bindIPv6` or a `mode` other than `auto` applies them to UDP too; see [Custom direct outbounds and UDP](#custom-direct-outbounds-and-udp).
 - **Per-packet mode** (v1, and v2 without connect): a datagram whose target is rejected, cannot be resolved, is not valid UTF-8 or cannot be sent is dropped alone, with a DEBUG line, and the tunnel goes on. Each tunnel keeps up to 32 routes for 30 s, drops included. An unknown address type ends the tunnel. **Connect mode** (v2): a refused target ends the tunnel before anything is sent.
 - Datagrams leave from a socket of the destination's family (the IPv4 one bound when the tunnel opens, the IPv6 one at the first IPv6 destination), so IPv4 and IPv6 targets work on macOS and on hosts with `bindv6only` too. Replies from IPv4 targets are tagged as IPv4.
 - Only datagrams sent count as upload traffic. A zero-length datagram is relayed like any other, both ways.
@@ -87,6 +88,39 @@ Clients carry UDP over a CONNECT tunnel to the magic address `sp.v2.udp-over-tcp
 - A kick (its credential revoked, see Hot reload above) ends the tunnel at once: also one still opening (a client stopped inside its request, a target still being routed). Datagrams the tunnel has not begun to send are dropped, and a reply the client is not reading is abandoned. When the client closes its sending side, the reply being written gets up to 5 s to finish before the tunnel closes, unless a kick comes first.
 
 To refuse all UDP, add the ACL rule `reject(all, udp/0-65535)`: tunnels still open, and their datagrams are dropped. A rule naming the magic address has no effect, since that address is not routed.
+
+#### Custom direct outbounds and UDP
+
+A rule's `direct` outbound applies to the UDP targets it matches as it does to TCP ones, in UoT v1 and in both v2 modes. With a `wgcf` interface and the routing that sends traffic bound to it through WARP already deployed (the agent sets up neither), this sends the matching targets' TCP and UDP (QUIC included) through `wgcf`, and the rest by the default route:
+
+```yaml
+outbounds:
+  - name: direct
+    type: direct
+  - name: warp
+    type: direct
+    direct:
+      mode: 46
+      bindDevice: wgcf
+
+acl:
+  inline:
+    - warp(suffix:openai.com)
+    - warp(suffix:chatgpt.com)
+    - warp(suffix:netflix.com)
+    - warp(geosite:google)
+    - direct(all)
+```
+
+The names are examples. The agent only binds the sockets to the device; DNS lookups do not go through it.
+
+- **What applies**: `bindDevice` (Linux only, `SO_BINDTODEVICE`), `bindIPv4` (the source of IPv4 datagrams), `bindIPv6` (the source of IPv6 datagrams) and `mode`. A bind address sets the source of its own family only: with `bindIPv4` alone, IPv6 datagrams leave unbound, as TCP does. `fastOpen`, `tcpNoDelay`, `tcpKeepAlive` and `connectTimeout` concern TCP alone; an outbound with only those sends UDP as a plain `direct` does.
+- **Addresses and families**: datagrams go only to the addresses the route checked (the router's, with `--block_private_ip`; else the target's own IP; else, for a name, one lookup in the agent's DNS cache, both families), never through another resolver. `mode` picks among them: `4` and `6` that family alone, `46` and `auto` IPv4 first, `64` IPv6 first. The other family is tried only when binding, connecting or sending over the first fails, never because no reply came. A target with no address of a family the mode allows is dropped (per-packet mode; kept as a drop like a rejection) or ends the tunnel (connect mode).
+- **Connect mode** picks its address when the tunnel opens and keeps it: the socket is bound as the outbound says and connected to the first address that works. When none does (the device is missing, the source address is not on this host, the family has no route), the tunnel ends before anything is sent.
+- **Per-packet mode** routes each target on its own and keeps the outbound in the cached route, so two names on one address keep their own outbounds. Each outbound sends from its own socket of each family, bound for its first datagram of that family: at most 8 such sockets per tunnel, the least recently used closed for a ninth. A failed bind is kept apart (at most 8, the least recently hit replaced by a ninth; tried again after 1 s) and closes no socket; meanwhile that outbound's datagrams of the family move on to the other family its mode allows, and are dropped when it allows none. Replies from every socket come back, with their real source. A tunnel that only uses plain `direct` keeps its two sockets and nothing more.
+- **No fallback**: a datagram that cannot leave through its outbound is dropped (per-packet) or ends the tunnel (connect mode); it never leaves from a plain socket instead.
+- **A device that goes away**: a socket bound to a deleted device never sends again, even once a device of that name is back. In per-packet mode the socket is closed after its failed send, and the outbound's next datagram binds a new one, which works again once the device is back; a device that is only down keeps its socket, whose datagrams are dropped until the device is up. A connect-mode tunnel ends on a failed send, as on any. Meanwhile nothing goes out by another route.
+- **A bind address only sets the source.** Which route a datagram takes is up to the system's rules for that source: with the device down (and, for IPv6, deleted) the kernel sends source-bound datagrams by the main table, by the default route, and TCP does the same. Only `bindDevice` keeps traffic on the device.
 
 ### Connection logs
 

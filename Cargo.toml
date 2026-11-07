@@ -26,7 +26,7 @@ async-trait = "0.1"
 arc-swap = "1"
 libc = "0.2"
 base64 = "0.22"
-socket2 = "0.6"
+socket2 = { version = "0.6", features = ["all"] }
 # H3 backend: tokio-quiche wraps cloudflare/quiche with a tokio
 # event-loop driver.  `gcongestion` enables `Bbr2Gcongestion`, mapped from
 # `config::CongestionControl::Bbr`.

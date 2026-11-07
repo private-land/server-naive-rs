@@ -148,6 +148,90 @@ impl Default for DirectConfig {
     }
 }
 
+/// The UDP options of a `direct` outbound: those of its options that apply
+/// to UDP, bound as acl-engine's `Direct` binds its UDP sockets (the bind IP
+/// of the socket's family, else the unspecified address; the device with
+/// `SO_BINDTODEVICE`, Linux only). Only the socket's own family is bound:
+/// with `bindIPv4` alone, an IPv6 socket is not bound, as for TCP.
+///
+/// UDP-over-TCP sends a datagram routed to such an outbound from sockets
+/// these options bind, and from no other: one that cannot leave that way is
+/// dropped (see `uot.rs`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DirectUdpOptions {
+    pub mode: DirectMode,
+    pub bind_ipv4: Option<std::net::Ipv4Addr>,
+    pub bind_ipv6: Option<std::net::Ipv6Addr>,
+    pub bind_device: Option<String>,
+}
+
+impl DirectUdpOptions {
+    /// The UDP options among `opts`; `None` when it sets none (a mode of
+    /// `auto`, nothing bound), as for an outbound custom only for TCP.
+    pub fn of(opts: &DirectOptions) -> Option<Self> {
+        let udp = Self {
+            mode: opts.mode,
+            bind_ipv4: opts.bind_ip4,
+            bind_ipv6: opts.bind_ip6,
+            bind_device: opts.bind_device.clone(),
+        };
+        (udp != Self::default()).then_some(udp)
+    }
+
+    /// A new non-blocking UDP socket of one family (IPv6 with `ipv6`, then
+    /// IPv6 only), bound as the outbound says.
+    pub fn bind(&self, ipv6: bool) -> std::io::Result<std::net::UdpSocket> {
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+        let (domain, ip) = if ipv6 {
+            (
+                socket2::Domain::IPV6,
+                IpAddr::V6(self.bind_ipv6.unwrap_or(Ipv6Addr::UNSPECIFIED)),
+            )
+        } else {
+            (
+                socket2::Domain::IPV4,
+                IpAddr::V4(self.bind_ipv4.unwrap_or(Ipv4Addr::UNSPECIFIED)),
+            )
+        };
+        let socket =
+            socket2::Socket::new(domain, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))?;
+        if ipv6 {
+            socket.set_only_v6(true)?;
+        }
+        if let Some(device) = &self.bind_device {
+            #[cfg(target_os = "linux")]
+            socket.bind_device(Some(device.as_bytes()))?;
+            #[cfg(not(target_os = "linux"))]
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                format!("bindDevice {device} is only supported on Linux"),
+            ));
+        }
+        socket.bind(&SocketAddr::new(ip, 0).into())?;
+        socket.set_nonblocking(true)?;
+        Ok(socket.into())
+    }
+
+    /// Whether `socket`, one of its own whose send just failed, can never
+    /// send again: its device is gone (the error a send gets for that varies,
+    /// the device the socket is bound to does not), and a device made since
+    /// with the same name is another one. Then another socket has to be
+    /// bound.
+    pub fn is_stale(&self, socket: &tokio::net::UdpSocket) -> bool {
+        #[cfg(target_os = "linux")]
+        if let Some(device) = &self.bind_device {
+            // The socket keeps the device's index: once that device is gone,
+            // reading it back fails (ENODEV).
+            return !matches!(
+                socket2::SockRef::from(socket).device(),
+                Ok(Some(bound)) if bound == device.as_bytes()
+            );
+        }
+        let _ = socket;
+        false
+    }
+}
+
 #[derive(Clone)]
 pub enum OutboundHandler {
     /// Direct connection. `custom_dial` is true when the outbound sets any
@@ -155,10 +239,13 @@ pub enum OutboundHandler {
     /// bindIPv4/bindIPv6/bindDevice, a non-`auto` IP mode, TCP Fast Open, a
     /// non-default TCP_NODELAY, a non-default keepalive, or a non-default
     /// connect timeout — so the router routes such handlers through their own
-    /// dialer (`inner`).
+    /// dialer (`inner`). `udp` holds the options among them that apply to
+    /// UDP (`None` when there are none: TCP options alone leave UDP plain);
+    /// a handler with UDP options is always a custom dialer.
     Direct {
         inner: Arc<Direct>,
         custom_dial: bool,
+        udp: Option<Arc<DirectUdpOptions>>,
     },
     Socks5 {
         inner: Arc<Socks5>,
@@ -323,6 +410,7 @@ impl OutboundHandler {
                     tcp_nodelay,
                     tcp_keepalive,
                 };
+                let udp = DirectUdpOptions::of(&opts).map(Arc::new);
                 let direct = Direct::with_options(opts)
                     .map_err(|e| anyhow!("Invalid direct outbound '{}': {}", entry.name, e))?;
 
@@ -361,6 +449,7 @@ impl OutboundHandler {
                 Ok(OutboundHandler::Direct {
                     inner: Arc::new(direct),
                     custom_dial,
+                    udp,
                 })
             }
             "socks5" => {
@@ -427,6 +516,15 @@ impl OutboundHandler {
         }
     }
 
+    /// The UDP options of a `direct` outbound that has any; `None` for
+    /// every other outbound.
+    pub fn udp(&self) -> Option<&Arc<DirectUdpOptions>> {
+        match self {
+            OutboundHandler::Direct { udp, .. } => udp.as_ref(),
+            _ => None,
+        }
+    }
+
     #[allow(dead_code)]
     pub fn allows_udp(&self) -> bool {
         match self {
@@ -486,6 +584,7 @@ impl AclEngine {
             Arc::new(OutboundHandler::Direct {
                 inner: Arc::new(Direct::new()),
                 custom_dial: false,
+                udp: None,
             })
         });
 
@@ -544,6 +643,7 @@ impl AclEngine {
             Arc::new(OutboundHandler::Direct {
                 inner: Arc::new(Direct::new()),
                 custom_dial: false,
+                udp: None,
             }),
         );
         outbounds.insert(
@@ -710,6 +810,153 @@ impl AclRouter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The YAML deployed for wgcf: `mode: 46` unquoted reads as the mode
+    /// `46`, and the outbound keeps its UDP options (bound device, mode),
+    /// which UDP-over-TCP sends with.
+    #[test]
+    fn unquoted_mode_reads_and_keeps_the_udp_options() {
+        let yaml = r#"
+outbounds:
+  - name: direct
+    type: direct
+  - name: warp
+    type: direct
+    direct:
+      mode: 46
+      bindDevice: wgcf
+acl:
+  inline:
+    - warp(suffix:openai.com)
+    - direct(all)
+"#;
+        let config: AclConfig = serde_yaml::from_str(yaml).unwrap();
+        let warp = config.outbounds[1].direct.as_ref().unwrap();
+        assert_eq!(warp.mode, "46");
+        assert_eq!(warp.bind_device.as_deref(), Some("wgcf"));
+        let opts = DirectOptions {
+            mode: DirectMode::Prefer46,
+            bind_device: warp.bind_device.clone(),
+            ..DirectOptions::default()
+        };
+        assert_eq!(
+            DirectUdpOptions::of(&opts),
+            Some(DirectUdpOptions {
+                mode: DirectMode::Prefer46,
+                bind_device: Some("wgcf".into()),
+                ..DirectUdpOptions::default()
+            })
+        );
+    }
+
+    /// Only bind addresses, a device and an IP mode other than `auto` are
+    /// UDP options: a direct outbound with TCP options alone is a custom
+    /// dialer for TCP and plain for UDP.
+    #[test]
+    fn direct_udp_options_are_those_that_apply_to_udp() {
+        let handler = |config: DirectConfig| {
+            OutboundHandler::from_entry(&OutboundEntry {
+                name: "d".into(),
+                outbound_type: "direct".into(),
+                socks5: None,
+                http: None,
+                direct: Some(config),
+            })
+            .unwrap()
+        };
+        let udp = |config| handler(config).udp().map(|udp| (**udp).clone());
+        assert_eq!(udp(DirectConfig::default()), None);
+        for tcp_only in [
+            DirectConfig {
+                fast_open: true,
+                ..Default::default()
+            },
+            DirectConfig {
+                tcp_nodelay: false,
+                ..Default::default()
+            },
+            DirectConfig {
+                tcp_keepalive_secs: 5,
+                ..Default::default()
+            },
+            DirectConfig {
+                connect_timeout_secs: 3,
+                ..Default::default()
+            },
+        ] {
+            let handler = handler(tcp_only.clone());
+            assert!(
+                matches!(
+                    handler,
+                    OutboundHandler::Direct {
+                        custom_dial: true,
+                        ..
+                    }
+                ),
+                "{tcp_only:?}"
+            );
+            assert!(handler.udp().is_none(), "{tcp_only:?}");
+        }
+        for (mode, want) in [
+            ("4", DirectMode::Only4),
+            ("only6", DirectMode::Only6),
+            ("46", DirectMode::Prefer46),
+            ("prefer6", DirectMode::Prefer64),
+        ] {
+            let config = DirectConfig {
+                mode: mode.into(),
+                ..Default::default()
+            };
+            assert_eq!(udp(config).map(|udp| udp.mode), Some(want), "mode {mode}");
+        }
+        let config = DirectConfig {
+            bind_ipv4: Some("127.0.0.1".into()),
+            fast_open: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            udp(config),
+            Some(DirectUdpOptions {
+                bind_ipv4: Some(std::net::Ipv4Addr::LOCALHOST),
+                ..DirectUdpOptions::default()
+            })
+        );
+        let config = DirectConfig {
+            bind_ipv6: Some("::1".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            udp(config).and_then(|udp| udp.bind_ipv6),
+            Some(std::net::Ipv6Addr::LOCALHOST)
+        );
+    }
+
+    /// A UDP socket of the options binds its own family's address alone, and
+    /// an IPv6 one is IPv6 only.
+    #[test]
+    fn direct_udp_options_bind_their_family() {
+        let udp = DirectUdpOptions {
+            bind_ipv4: Some(std::net::Ipv4Addr::LOCALHOST),
+            ..DirectUdpOptions::default()
+        };
+        let v4 = udp.bind(false).unwrap();
+        assert_eq!(v4.local_addr().unwrap().ip(), std::net::Ipv4Addr::LOCALHOST);
+        if let Ok(v6) = udp.bind(true) {
+            assert!(v6.local_addr().unwrap().ip().is_unspecified());
+            assert!(socket2::SockRef::from(&v6).only_v6().unwrap());
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let device = DirectUdpOptions {
+                bind_device: Some("lo0".into()),
+                ..DirectUdpOptions::default()
+            };
+            assert_eq!(
+                device.bind(false).unwrap_err().kind(),
+                std::io::ErrorKind::Unsupported
+            );
+        }
+    }
 
     #[test]
     fn test_parse_acl_config() {

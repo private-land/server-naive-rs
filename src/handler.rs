@@ -1185,6 +1185,7 @@ mod tests {
         let custom_dial = Arc::new(acl::OutboundHandler::Direct {
             inner: Arc::new(acl::Direct::new()),
             custom_dial: true,
+            udp: None,
         });
         let unresolved = Address::Domain("unresolved.invalid".into(), target_port);
         let ipv6: std::net::Ipv6Addr = "2001:db8::8".parse().unwrap();
