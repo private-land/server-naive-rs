@@ -530,6 +530,7 @@ where
         server.conn_config.buffer_size,
         Some((user_id, stats)),
         false,
+        server.conn_config.block_bittorrent,
     );
 
     let cancelled = tokio::select! {
@@ -546,6 +547,9 @@ where
                         termination = %r.termination,
                         "Relay done"
                     );
+                }
+                Err(e) if crate::core::BitTorrentBlocked::is(&e) => {
+                    log::debug!(peer = %peer_addr, target = %target, "BitTorrent blocked");
                 }
                 Err(e) => {
                     log::debug!(
@@ -1030,6 +1034,7 @@ mod tests {
             tcp_backlog: 1024,
             tcp_nodelay: true,
             max_connections: 1024,
+            block_bittorrent: true,
         }
     }
 
@@ -1695,6 +1700,64 @@ mod tests {
             let encoded = header.strip_prefix("Basic ").unwrap();
             assert!(!text.contains(TEST_UUID), "{name}: {text}");
             assert!(!text.contains(encoded), "{name}: {text}");
+        }
+    }
+
+    /// The switch reaches the relay of every CONNECT tunnel: with
+    /// BitTorrent blocked the handshake ends the relay before the target
+    /// gets any of it; with it off the target gets it, as any upload.
+    #[tokio::test]
+    async fn relay_blocks_bittorrent_as_the_server_says() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for block in [true, false] {
+            let server = Server::builder()
+                .authenticator(Arc::new(OnlyCredential("x")))
+                .stats(Arc::new(NoopStats))
+                .router(Arc::new(RejectAll))
+                .conn_config(ConnConfig {
+                    block_bittorrent: block,
+                    ..test_conn_config(Duration::from_secs(1))
+                })
+                .dns_cache(dns_cache_rs::DnsCache::new())
+                .build();
+            let (mut client, io) = tokio::io::duplex(1024);
+            let (mut remote, mut target) = tokio::io::duplex(1024);
+            let mut padded = NaivePaddedTransport::new(io);
+            let cancel = CancellationToken::new();
+            let to = Address::IPv4([192, 0, 2, 1], 6881);
+            let run = relay(
+                &server,
+                &mut padded,
+                &mut remote,
+                &to,
+                PEER.parse().unwrap(),
+                42,
+                cancel.clone(),
+            );
+            let check = async {
+                // One naive padding frame: [2B length][1B padding length][data].
+                client
+                    .write_all(b"\0\x14\0\x13BitTorrent protocol")
+                    .await
+                    .unwrap();
+                let mut got = [0u8; 20];
+                let read =
+                    tokio::time::timeout(Duration::from_millis(300), target.read_exact(&mut got))
+                        .await;
+                if block {
+                    assert!(read.is_err(), "the target got the handshake: {read:?}");
+                } else {
+                    read.expect("the handshake did not reach the target")
+                        .unwrap();
+                    assert_eq!(&got, b"\x13BitTorrent protocol");
+                }
+                cancel.cancel();
+            };
+            let (result, ()) =
+                tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(run, check) })
+                    .await
+                    .unwrap_or_else(|_| panic!("block {block}: the relay did not end"));
+            result.unwrap();
         }
     }
 }

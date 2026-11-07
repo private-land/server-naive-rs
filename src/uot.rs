@@ -20,7 +20,7 @@
 use anyhow::{anyhow, Result};
 use dns_cache_rs::DnsCache;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
@@ -34,6 +34,7 @@ use crate::connection_log::{ConnectionLog, UdpTargetLog};
 use crate::core::hooks::OutboundType;
 use crate::core::{Address, Server, UserId};
 use crate::logger::log;
+use acl_engine_rs::sniff::bittorrent;
 
 /// Matches the shutdown timeout used in the TCP relay path.
 const UOT_SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
@@ -189,6 +190,9 @@ enum UdpDrop {
     /// Routed to a `direct` outbound whose mode allows no family the
     /// target has an address of.
     NoAddress,
+    /// The target's first datagram is BitTorrent (see `UdpRoutes::route`):
+    /// the tunnel is blocked, not the datagram alone. Never cached.
+    BitTorrent,
 }
 
 impl UdpDrop {
@@ -198,6 +202,7 @@ impl UdpDrop {
             UdpDrop::Proxied => "routed to a proxy, which UDP cannot use",
             UdpDrop::LookupFailed => "lookup failed",
             UdpDrop::NoAddress => "has no address of a family its outbound's mode allows",
+            UdpDrop::BitTorrent => "BitTorrent",
         }
     }
 }
@@ -335,12 +340,26 @@ struct UdpRouteEntry {
 impl UdpRoutes {
     /// Where a datagram for `target` goes. An entry lasts a TTL after its
     /// route completed, however long the route took.
-    async fn route(&mut self, server: &Server, target: &Address) -> Result<UdpRoute, UdpDrop> {
+    ///
+    /// With BitTorrent blocked, `datagram` is the one for `target`: when
+    /// `target` is not in the cache (its first datagram, or the first since
+    /// its entry expired or was evicted), it goes through
+    /// `bittorrent::check_udp` before the route, and BitTorrent is
+    /// [`UdpDrop::BitTorrent`], neither routed nor kept.
+    async fn route(
+        &mut self,
+        server: &Server,
+        target: &Address,
+        datagram: Option<&[u8]>,
+    ) -> Result<UdpRoute, UdpDrop> {
         let asked = Instant::now();
         if let Some(entry) = self.entries.iter().find(|entry| {
             entry.target == *target && asked.duration_since(entry.at) < UDP_ROUTE_CACHE_TTL
         }) {
             return entry.route.clone();
+        }
+        if datagram.is_some_and(|datagram| bittorrent::check_udp(target.port(), datagram)) {
+            return Err(UdpDrop::BitTorrent);
         }
         let route = route_target(server, target).await;
         let now = Instant::now();
@@ -821,211 +840,328 @@ where
         let _ = tokio::time::timeout(UOT_SHUTDOWN_TIMEOUT, stream.shutdown()).await;
         return Ok(());
     };
-    let (is_connect, fixed, udp) = opened?;
-    if let Some((target, dest)) = &fixed {
-        log.target_connected("udp", target, || Some(dest.ip()));
-    }
-
-    let (mut h2_reader, mut h2_writer) = tokio::io::split(stream);
-    let udp = &udp;
-    let stats = &server.stats;
-
-    // When either direction ends (error or cancel), signal the other to stop.
-    let inner = CancellationToken::new();
-    let cancel_a = cancel.clone();
-    let inner_a = inner.clone();
-
-    // When a datagram was last relayed either way (sent to a target, or a
-    // reply written in full to the client), in ms since `started`; the
-    // watchdog ends the tunnel once that is the idle timeout ago.
-    let started = tokio::time::Instant::now();
-    let last_relayed = &AtomicU64::new(0);
-    let relayed = move || {
-        let since = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        last_relayed.store(since, Ordering::Relaxed);
+    // `fixed` lives in this block alone: a local the function kept (one
+    // borrowed, or moved out of in part) would stay in the tunnel's task for
+    // as long as the tunnel runs.
+    let (is_connect, udp_side) = {
+        let (is_connect, fixed, udp_side) = opened?;
+        if let Some((target, dest)) = &fixed {
+            log.target_connected("udp", target, || Some(dest.ip()));
+        }
+        (is_connect, udp_side)
     };
-    let quiet_until =
-        move || started + Duration::from_millis(last_relayed.load(Ordering::Relaxed)) + idle;
 
-    // ── Input loop: H2 → UDP ──────────────────────────────────────────────────
-    let input = async move {
-        let mut payload_buf = vec![0u8; 65535];
-        let mut targets = UdpTargetLog::default();
-        let mut routes = UdpRoutes::default();
-        'read: loop {
-            let next = async {
-                let target = if is_connect {
-                    None // connected socket; dest is implicit
-                } else {
-                    Some(read_addr_parser(&mut h2_reader).await?)
-                };
+    // The halves stay here, the relay borrowing them: a tunnel blocked as
+    // BitTorrent goes on reading after the relay (see below), and the write
+    // half is shut down once, at the very end. So does the buffer datagrams
+    // are read into.
+    let (mut read_half, mut write_half) = tokio::io::split(stream);
+    let mut payloads = vec![0u8; 65535];
+    // The relay proper, in a block of its own: what it borrows is let go,
+    // and its sockets closed, when it ends, rather than held in the
+    // tunnel's task while a tunnel blocked as BitTorrent drops datagrams.
+    let blocked = {
+        let udp_side = udp_side;
+        let (h2_reader, h2_writer) = (&mut read_half, &mut write_half);
+        let udp = &udp_side;
+        let stats = &server.stats;
+        let payload_buf = &mut payloads;
+        // With BitTorrent blocked (read here, once per tunnel), a datagram
+        // goes through `bittorrent::check_udp`: in connect mode the tunnel's
+        // first, before it is sent (the target was routed, and the socket
+        // opened, as the tunnel opened); in per-packet mode a target's first
+        // (one `routes` does not keep: its first, or its first since its
+        // entry expired or was evicted), before it is routed or sent.
+        // BitTorrent sets `blocked` and ends the relay through `inner`, the
+        // datagram unsent: the tunnel turns into a blackhole (below).
+        let block_bittorrent = server.conn_config.block_bittorrent;
+        let blocked = &AtomicBool::new(false);
 
-                let len = h2_reader.read_u16().await? as usize;
-                h2_reader.read_exact(&mut payload_buf[..len]).await?;
-                let payload = &payload_buf[..len];
+        // When either direction ends (error or cancel), signal the other to stop.
+        let inner = CancellationToken::new();
+        let cancel_a = cancel.clone();
+        let inner_a = inner.clone();
 
-                // A kick that came while the datagram was read or routed
-                // stops it; the loop then ends on the kick.
-                let sockets = match udp {
-                    UdpSide::Connected(socket, _) => {
-                        if cancel_a.is_cancelled() {
-                            return Ok::<_, anyhow::Error>(());
+        // When a datagram was last relayed either way (sent to a target, or a
+        // reply written in full to the client), in ms since `started`; the
+        // watchdog ends the tunnel once that is the idle timeout ago.
+        let started = tokio::time::Instant::now();
+        let last_relayed = &AtomicU64::new(0);
+        let relayed = move || {
+            let since = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            last_relayed.store(since, Ordering::Relaxed);
+        };
+        let quiet_until =
+            move || started + Duration::from_millis(last_relayed.load(Ordering::Relaxed)) + idle;
+
+        // ── Input loop: H2 → UDP ──────────────────────────────────────────────────
+        let input = async move {
+            let mut targets = UdpTargetLog::default();
+            let mut routes = UdpRoutes::default();
+            let mut first = block_bittorrent;
+            'read: loop {
+                let next = async {
+                    let target = if is_connect {
+                        None // connected socket; dest is implicit
+                    } else {
+                        Some(read_addr_parser(h2_reader).await?)
+                    };
+
+                    let len = h2_reader.read_u16().await? as usize;
+                    h2_reader.read_exact(&mut payload_buf[..len]).await?;
+                    let payload = &payload_buf[..len];
+
+                    // A kick that came while the datagram was read or routed
+                    // stops it; the loop then ends on the kick.
+                    let sockets = match udp {
+                        UdpSide::Connected(socket, dest) => {
+                            if cancel_a.is_cancelled() {
+                                return Ok::<_, anyhow::Error>(());
+                            }
+                            if std::mem::take(&mut first)
+                                && bittorrent::check_udp(dest.port(), payload)
+                            {
+                                log::debug!(peer = %peer_addr, target = %dest, "BitTorrent blocked");
+                                return Err(anyhow::Error::new(crate::core::BitTorrentBlocked));
+                            }
+                            let sent = socket.send(payload).await?;
+                            stats.record_upload(user_id, sent as u64);
+                            relayed();
+                            return Ok(());
                         }
-                        let sent = socket.send(payload).await?;
-                        stats.record_upload(user_id, sent as u64);
-                        relayed();
+                        UdpSide::PerPacket(sockets) => sockets,
+                    };
+                    // Per-packet mode: a datagram that cannot go is dropped alone.
+                    let target = match target.expect("per-packet mode reads a target") {
+                        Ok(target) => target,
+                        Err(e) => {
+                            log::debug!(peer = %peer_addr, error = %e, "UoT datagram dropped");
+                            return Ok(());
+                        }
+                    };
+                    let checked = block_bittorrent.then_some(payload);
+                    let route = match routes.route(server, &target, checked).await {
+                        Ok(route) => route,
+                        Err(UdpDrop::BitTorrent) => {
+                            log::debug!(peer = %peer_addr, target = %target, "BitTorrent blocked");
+                            return Err(anyhow::Error::new(crate::core::BitTorrentBlocked));
+                        }
+                        Err(drop) => {
+                            log::debug!(
+                                peer = %peer_addr,
+                                target = %target,
+                                reason = drop.reason(),
+                                "UoT datagram dropped"
+                            );
+                            return Ok(());
+                        }
+                    };
+                    if cancel_a.is_cancelled() {
                         return Ok(());
                     }
-                    UdpSide::PerPacket(sockets) => sockets,
-                };
-                // Per-packet mode: a datagram that cannot go is dropped alone.
-                let target = match target.expect("per-packet mode reads a target") {
-                    Ok(target) => target,
-                    Err(e) => {
-                        log::debug!(peer = %peer_addr, error = %e, "UoT datagram dropped");
-                        return Ok(());
+                    let sent = match &route {
+                        UdpRoute::Plain(dest) => sockets
+                            .send_to(payload, *dest)
+                            .await
+                            .map(|sent| (sent, *dest)),
+                        UdpRoute::Bound(route) => {
+                            sockets.send_bound(route, payload, &cancel_a).await
+                        }
+                    };
+                    let (sent, dest) = match sent {
+                        Ok(sent) => sent,
+                        Err(e) => {
+                            log::debug!(
+                                peer = %peer_addr,
+                                target = %target,
+                                error = %e,
+                                "UoT datagram dropped: send failed"
+                            );
+                            return Ok(());
+                        }
+                    };
+                    stats.record_upload(user_id, sent as u64);
+                    relayed();
+                    // Only a datagram that left in full counts as a target.
+                    if sent == payload.len() {
+                        targets.record(log, target, dest);
                     }
+                    Ok(())
                 };
-                let route = match routes.route(server, &target).await {
-                    Ok(route) => route,
-                    Err(drop) => {
-                        log::debug!(
-                            peer = %peer_addr,
-                            target = %target,
-                            reason = drop.reason(),
-                            "UoT datagram dropped"
-                        );
-                        return Ok(());
-                    }
-                };
-                if cancel_a.is_cancelled() {
-                    return Ok(());
-                }
-                let sent = match &route {
-                    UdpRoute::Plain(dest) => sockets
-                        .send_to(payload, *dest)
-                        .await
-                        .map(|sent| (sent, *dest)),
-                    UdpRoute::Bound(route) => sockets.send_bound(route, payload, &cancel_a).await,
-                };
-                let (sent, dest) = match sent {
-                    Ok(sent) => sent,
-                    Err(e) => {
-                        log::debug!(
-                            peer = %peer_addr,
-                            target = %target,
-                            error = %e,
-                            "UoT datagram dropped: send failed"
-                        );
-                        return Ok(());
-                    }
-                };
-                stats.record_upload(user_id, sent as u64);
-                relayed();
-                // Only a datagram that left in full counts as a target.
-                if sent == payload.len() {
-                    targets.record(log, target, dest);
-                }
-                Ok(())
-            };
 
-            tokio::select! {
-                biased;
-                _ = cancel_a.cancelled() => { inner_a.cancel(); break 'read; }
-                _ = inner_a.cancelled() => break 'read,
-                r = next => {
-                    if let Err(e) = r {
-                        log::debug!(peer = %peer_addr, error = %e, "UoT input ended");
-                        inner_a.cancel();
-                        break 'read;
+                tokio::select! {
+                    biased;
+                    _ = cancel_a.cancelled() => { inner_a.cancel(); break 'read; }
+                    _ = inner_a.cancelled() => break 'read,
+                    r = next => {
+                        if let Err(e) = r {
+                            if e.is::<crate::core::BitTorrentBlocked>() {
+                                blocked.store(true, Ordering::Relaxed);
+                            } else {
+                                log::debug!(peer = %peer_addr, error = %e, "UoT input ended");
+                            }
+                            inner_a.cancel();
+                            break 'read;
+                        }
                     }
                 }
             }
-        }
-    };
+        };
 
-    let cancel_b = cancel.clone();
-    let inner_b = inner.clone();
+        let cancel_b = cancel.clone();
+        let inner_b = inner.clone();
 
-    // ── Output loop: UDP → H2 ────────────────────────────────────────────────
-    let output = async move {
-        let mut buf = vec![0u8; 65535];
-        let mut turn = 0;
-        'write: loop {
-            let (n, from) = tokio::select! {
-                biased;
-                _ = cancel_b.cancelled() => { inner_b.cancel(); break 'write; }
-                _ = inner_b.cancelled() => break 'write,
-                result = udp.recv(&mut buf, &mut turn) => match result {
-                    Ok(received) => received,
-                    Err(e) => {
-                        log::debug!(peer = %peer_addr, error = %e, "UoT output ended");
-                        inner_b.cancel();
-                        break 'write;
-                    }
-                },
-            };
-            // A client that stops reading must not hold the tunnel: a kick
-            // abandons the reply at once; when the other direction ends,
-            // the frame being written gets the shutdown bound to finish,
-            // unless a kick comes meanwhile.
-            let write = write_uot_packet(&mut h2_writer, from, &buf[..n], is_connect);
-            tokio::pin!(write);
-            let written = tokio::select! {
-                biased;
-                _ = cancel_b.cancelled() => { inner_b.cancel(); break 'write; }
-                written = &mut write => written,
-                _ = inner_b.cancelled() => {
-                    tokio::select! {
-                        biased;
-                        _ = cancel_b.cancelled() => {}
-                        finished = tokio::time::timeout(UOT_SHUTDOWN_TIMEOUT, write) => {
-                            if let Ok(Ok(())) = finished {
-                                stats.record_download(user_id, n as u64);
+        // ── Output loop: UDP → H2 ────────────────────────────────────────────────
+        let output = async move {
+            let mut buf = vec![0u8; 65535];
+            let mut turn = 0;
+            'write: loop {
+                let (n, from) = tokio::select! {
+                    biased;
+                    _ = cancel_b.cancelled() => { inner_b.cancel(); break 'write; }
+                    _ = inner_b.cancelled() => break 'write,
+                    result = udp.recv(&mut buf, &mut turn) => match result {
+                        Ok(received) => received,
+                        Err(e) => {
+                            log::debug!(peer = %peer_addr, error = %e, "UoT output ended");
+                            inner_b.cancel();
+                            break 'write;
+                        }
+                    },
+                };
+                // A client that stops reading must not hold the tunnel: a kick
+                // abandons the reply at once; when the other direction ends,
+                // the frame being written gets the shutdown bound to finish,
+                // unless a kick comes meanwhile. The end is seen before the
+                // write: a reply the client takes as the tunnel is found
+                // sending BitTorrent is dropped all the same.
+                let write = write_uot_packet(h2_writer, from, &buf[..n], is_connect);
+                tokio::pin!(write);
+                let written = tokio::select! {
+                    biased;
+                    _ = cancel_b.cancelled() => { inner_b.cancel(); break 'write; }
+                    _ = inner_b.cancelled() => {
+                        // Blocked as BitTorrent: no reply follows this one,
+                        // and the tunnel stays (below), so it is not
+                        // finished either.
+                        if blocked.load(Ordering::Relaxed) {
+                            break 'write;
+                        }
+                        tokio::select! {
+                            biased;
+                            _ = cancel_b.cancelled() => {}
+                            finished = tokio::time::timeout(UOT_SHUTDOWN_TIMEOUT, write) => {
+                                if let Ok(Ok(())) = finished {
+                                    stats.record_download(user_id, n as u64);
+                                }
                             }
                         }
+                        break 'write;
                     }
+                    written = &mut write => written,
+                };
+                if written.is_err() {
+                    inner_b.cancel();
                     break 'write;
                 }
-            };
-            if written.is_err() {
-                inner_b.cancel();
-                break 'write;
+                stats.record_download(user_id, n as u64);
+                relayed();
             }
-            stats.record_download(user_id, n as u64);
-            relayed();
-        }
+        };
 
-        // Always shut down the write half cleanly — gives the client a proper FIN
-        // instead of an abrupt RST regardless of whether we exited due to cancel,
-        // error, or natural EOF.
-        let _ = tokio::time::timeout(UOT_SHUTDOWN_TIMEOUT, h2_writer.shutdown()).await;
+        let inner_w = inner.clone();
+        let watchdog = async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = inner_w.cancelled() => return,
+                    _ = tokio::time::sleep_until(quiet_until()) => {}
+                }
+                // A datagram may have been relayed while this slept.
+                if quiet_until() <= tokio::time::Instant::now() {
+                    log::debug!(peer = %peer_addr, "UoT idle, closing");
+                    inner_w.cancel();
+                    return;
+                }
+            }
+        };
+
+        tokio::join!(input, output, watchdog);
+        blocked.load(Ordering::Relaxed)
     };
 
-    let inner_w = inner.clone();
-    let watchdog = async move {
-        loop {
-            tokio::select! {
-                biased;
-                _ = inner_w.cancelled() => return,
-                _ = tokio::time::sleep_until(quiet_until()) => {}
-            }
-            // A datagram may have been relayed while this slept.
-            if quiet_until() <= tokio::time::Instant::now() {
-                log::debug!(peer = %peer_addr, "UoT idle, closing");
-                inner_w.cancel();
-                return;
-            }
+    if blocked && !cancel.is_cancelled() {
+        // BitTorrent: the tunnel turns into a blackhole. Nothing more is
+        // sent or delivered, and its sockets are closed at once, whichever
+        // outbound they are of. But it stays, without a FIN, and its
+        // datagrams are read and dropped (the stream stays framed, and the
+        // client's upload goes on), until the client sends none for the
+        // idle timeout, or its stream ends or fails, or a kick comes: a
+        // client whose tunnel ended would open the next one at once, with
+        // its next datagram. Dropped datagrams count as activity, not
+        // traffic. Its sockets went with the relay.
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {}
+            () = drop_datagrams(
+                &mut read_half,
+                is_connect,
+                server.conn_config.idle_timeout,
+                &mut payloads,
+            ) => {}
         }
-    };
+    }
 
-    tokio::join!(input, output, watchdog);
+    // Always shut down the write half cleanly — gives the client a proper FIN
+    // instead of an abrupt RST regardless of whether we exited due to cancel,
+    // error, or natural EOF.
+    let _ = tokio::time::timeout(UOT_SHUTDOWN_TIMEOUT, write_half.shutdown()).await;
 
+    // However the blackhole ended (idle, the stream's end, a kick), the
+    // tunnel ends as blocked.
+    if blocked {
+        return Err(anyhow::Error::new(crate::core::BitTorrentBlocked));
+    }
     if cancel.is_cancelled() {
         log::debug!(peer = %peer_addr, "UoT connection kicked");
     }
 
     Ok(())
+}
+
+/// Reads the datagrams of a tunnel blocked as BitTorrent (see
+/// `handle_uot_stream`) into `buf` and drops them, until the client sends
+/// none for `idle` (each one starts the wait again), or its stream ends,
+/// fails, or has a datagram that cannot be read past.
+async fn drop_datagrams<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    is_connect: bool,
+    idle: Duration,
+    buf: &mut [u8],
+) {
+    let mut quiet = std::pin::pin!(tokio::time::sleep(idle));
+    loop {
+        let datagram = async {
+            if !is_connect {
+                // A name that is not UTF-8 is that datagram's error alone,
+                // as when relaying.
+                let _ = read_addr_parser(reader).await?;
+            }
+            let len = reader.read_u16().await? as usize;
+            reader.read_exact(&mut buf[..len]).await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::select! {
+            biased;
+            read = datagram => {
+                if read.is_err() {
+                    return;
+                }
+                quiet.as_mut().reset(Instant::now() + idle);
+            }
+            () = &mut quiet => return,
+        }
+    }
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
@@ -1120,6 +1256,7 @@ mod tests {
                 tcp_backlog: 1024,
                 tcp_nodelay: true,
                 max_connections: 1024,
+                block_bittorrent: true,
             })
             .dns_cache(dns)
             .build()
@@ -1512,33 +1649,33 @@ mod tests {
 
         for _ in 0..2 {
             assert_eq!(
-                routes.route(&server, &target(1)).await,
+                routes.route(&server, &target(1), None).await,
                 Err(UdpDrop::Rejected)
             );
             assert_eq!(
-                routes.route(&server, &target(2)).await,
+                routes.route(&server, &target(2), None).await,
                 Err(UdpDrop::Proxied)
             );
-            assert_eq!(routes.route(&server, &target(53)).await, sent_to(53));
+            assert_eq!(routes.route(&server, &target(53), None).await, sent_to(53));
         }
         assert_eq!(router.routed(), 3);
 
         tokio::time::advance(UDP_ROUTE_CACHE_TTL).await;
-        assert_eq!(routes.route(&server, &target(53)).await, sent_to(53));
+        assert_eq!(routes.route(&server, &target(53), None).await, sent_to(53));
         assert_eq!(router.routed(), 4);
 
         // Target 53 is now the oldest of a full cache.
         let capacity = UDP_ROUTE_CACHE_CAPACITY as u16;
         for port in 1000..1000 + capacity {
             tokio::time::advance(Duration::from_millis(1)).await;
-            routes.route(&server, &target(port)).await.unwrap();
+            routes.route(&server, &target(port), None).await.unwrap();
         }
         assert_eq!(routes.entries.len(), UDP_ROUTE_CACHE_CAPACITY);
         assert_eq!(router.routed(), 4 + usize::from(capacity));
-        routes.route(&server, &target(53)).await.unwrap();
+        routes.route(&server, &target(53), None).await.unwrap();
         assert_eq!(router.routed(), 5 + usize::from(capacity));
         // Evicting 1000 made room for 53; 1001 is still cached.
-        routes.route(&server, &target(1001)).await.unwrap();
+        routes.route(&server, &target(1001), None).await.unwrap();
         assert_eq!(router.routed(), 5 + usize::from(capacity));
     }
 
@@ -3681,5 +3818,417 @@ mod tests {
         assert!(result.is_err(), "an unfinished request is an error");
         assert!(rest.is_empty(), "{rest:?}");
         assert!(started.elapsed() < idle * 5, "took {:?}", started.elapsed());
+    }
+
+    // ── BitTorrent blocking ──────────────────────────────────────────────────
+
+    /// A DHT ping (BEP 5), what a BitTorrent client sends the DHT nodes it
+    /// knows of.
+    const DHT_PING: &[u8] = b"d1:ad2:id20:\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11e1:q4:ping1:t2:aa1:y1:qe";
+
+    /// A server routing through `router` that blocks BitTorrent or not,
+    /// with the idle timeout `idle`.
+    fn bt_server(
+        block: bool,
+        idle: Duration,
+        router: Arc<dyn OutboundRouter>,
+        stats: Arc<Traffic>,
+    ) -> Server {
+        Server::builder()
+            .authenticator(Arc::new(NoAuth))
+            .stats(stats)
+            .router(router)
+            .conn_config(ConnConfig {
+                idle_timeout: idle,
+                uplink_only_timeout: Duration::from_secs(1),
+                downlink_only_timeout: Duration::from_secs(1),
+                connect_timeout: Duration::from_secs(2),
+                request_timeout: Duration::from_secs(5),
+                tls_handshake_timeout: Duration::from_secs(10),
+                buffer_size: 32 * 1024,
+                tcp_backlog: 1024,
+                tcp_nodelay: true,
+                max_connections: 1024,
+                block_bittorrent: block,
+            })
+            .dns_cache(DnsCache::new())
+            .build()
+    }
+
+    /// The tunnel of `way` on `server`, with `cancel` as its kick; sets
+    /// `ended` once it returns.
+    async fn bt_tunnel(
+        server: &Server,
+        way: Way,
+        cancel: CancellationToken,
+        stream: DuplexStream,
+        ended: &AtomicBool,
+    ) -> Result<()> {
+        let log = ConnectionLog::new(None, 42, 7, PEER.parse().unwrap(), "h2");
+        let peer = PEER.parse().unwrap();
+        let result = handle_uot_stream(stream, way.version(), server, 42, peer, cancel, &log).await;
+        ended.store(true, Ordering::SeqCst);
+        result
+    }
+
+    /// Whether the client reads the tunnel's end (or anything) within a
+    /// moment.
+    async fn reads_anything(client: &mut DuplexStream) -> bool {
+        let mut buf = [0u8; 64];
+        tokio::time::timeout(Duration::from_millis(50), client.read(&mut buf))
+            .await
+            .is_ok()
+    }
+
+    /// The datagram that is BitTorrent (connect mode: the tunnel's first;
+    /// per-packet: the first to a target) is not sent, nor any after it, and
+    /// the tunnel's sockets are closed at once (plain and an outbound's
+    /// alike). The tunnel stays, without a FIN, reading what the client
+    /// sends for as long as it sends it, past the idle timeout; once the
+    /// client stops for that long it ends, and only then shuts down. The
+    /// datagrams dropped are not traffic. In every way a client sends.
+    #[tokio::test]
+    async fn uot_bittorrent_turns_the_tunnel_into_a_blackhole() {
+        let custom = custom_direct(mode("46"));
+        let routers: [Arc<dyn OutboundRouter>; 2] = [
+            Arc::new(DirectRouter::with_cache(false, DnsCache::new())),
+            Arc::new(FixedRouter(through(&custom, &[]))),
+        ];
+        for way in WAYS {
+            for (index, router) in routers.iter().enumerate() {
+                let what = format!("{way:?}, router {index}");
+                let target = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                let to_target = address(target.local_addr().unwrap());
+                let node = udp_sink("127.0.0.1:0").await;
+                let to_node = address(node.local_addr().unwrap());
+                let stats = Arc::new(Traffic::default());
+                let idle = Duration::from_millis(800);
+                let server = bt_server(true, idle, router.clone(), stats.clone());
+                let (mut client, stream) = tokio::io::duplex(64 * 1024);
+                let ended = AtomicBool::new(false);
+                let to = (!way.is_connect()).then_some(&to_target);
+                let client = async {
+                    if way.is_connect() {
+                        // The DHT ping comes first, to the tunnel's target.
+                        let frames = way.frames(&to_node, &[DHT_PING, b"after"]);
+                        client.write_all(&frames).await.unwrap();
+                    } else {
+                        // A datagram that is not goes first, and is answered;
+                        // then the DHT ping, to a target new to the tunnel.
+                        let frames = way.frames(&to_target, &[b"hello"]);
+                        client.write_all(&frames).await.unwrap();
+                        let mut buf = [0u8; 64];
+                        let (n, relay) = target.recv_from(&mut buf).await.unwrap();
+                        assert_eq!(&buf[..n], b"hello", "{what}");
+                        target.send_to(b"answer", relay).await.unwrap();
+                        let (_, reply) = read_reply(&mut client, false).await;
+                        assert_eq!(reply, b"answer", "{what}");
+                        let blocked = [datagram(Some(&to_node), DHT_PING), datagram(to, b"after")];
+                        client.write_all(&blocked.concat()).await.unwrap();
+                        // The socket is closed: its port can be had again.
+                        tokio::time::timeout(Duration::from_secs(2), async {
+                            while std::net::UdpSocket::bind(("0.0.0.0", relay.port())).is_err() {
+                                tokio::time::sleep(Duration::from_millis(10)).await;
+                            }
+                        })
+                        .await
+                        .unwrap_or_else(|_| panic!("{what}: the tunnel kept its socket"));
+                    }
+                    assert_untouched(&node).await;
+                    assert_untouched(&target).await;
+
+                    // The client goes on sending for longer than the idle
+                    // timeout: the tunnel reads it all, and stays.
+                    let sending = tokio::time::Instant::now();
+                    while sending.elapsed() < 2 * idle {
+                        client.write_all(&datagram(to, b"more")).await.unwrap();
+                        assert!(!reads_anything(&mut client).await, "{what}: a FIN or reply");
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                    assert!(!ended.load(Ordering::SeqCst), "{what}: ended while used");
+                    assert_untouched(&target).await;
+                    // Once it stops, the tunnel idles out, and shuts down.
+                    let stopped = tokio::time::Instant::now();
+                    let mut rest = Vec::new();
+                    client.read_to_end(&mut rest).await.unwrap();
+                    assert!(rest.is_empty(), "{what}: {rest:?}");
+                    assert!(
+                        stopped.elapsed() >= idle / 2,
+                        "{what}: {:?}",
+                        stopped.elapsed()
+                    );
+                };
+                let (result, ()) = tokio::time::timeout(Duration::from_secs(15), async {
+                    tokio::join!(
+                        bt_tunnel(&server, way, CancellationToken::new(), stream, &ended),
+                        client
+                    )
+                })
+                .await
+                .unwrap_or_else(|_| panic!("{what}: timed out"));
+                // The tunnel ends as blocked, however the blackhole ended.
+                assert!(result.unwrap_err().is::<crate::core::BitTorrentBlocked>());
+                let moved = (
+                    stats.upload.load(Ordering::Relaxed),
+                    stats.download.load(Ordering::Relaxed),
+                );
+                let want = if way.is_connect() { (0, 0) } else { (5, 6) };
+                assert_eq!(moved, want, "{what}");
+            }
+        }
+    }
+
+    /// A reply whose write to the client is blocked when the tunnel is
+    /// found sending BitTorrent is dropped at once, without a FIN: the
+    /// tunnel stays, reading, until a kick ends it at once.
+    #[tokio::test]
+    async fn uot_bittorrent_drops_a_blocked_reply_and_a_kick_ends_it() {
+        let (flood, flooded) = spawn_udp_flood().await;
+        let flood = address(flood);
+        let node = udp_sink("127.0.0.1:0").await;
+        let to_node = address(node.local_addr().unwrap());
+        let router = Arc::new(DirectRouter::with_cache(false, DnsCache::new()));
+        let server = bt_server(true, Duration::from_secs(60), router, Arc::default());
+        let cancel = CancellationToken::new();
+        let (mut client, stream) = tokio::io::duplex(256);
+        let ended = AtomicBool::new(false);
+        let kick = cancel.clone();
+        let client = async {
+            let request = [v2_request(false, &flood), datagram(Some(&flood), b"go")].concat();
+            client.write_all(&request).await.unwrap();
+            // The replies are out: the first one's write is now blocked.
+            flooded.notified().await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            client
+                .write_all(&datagram(Some(&to_node), DHT_PING))
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert!(!ended.load(Ordering::SeqCst), "the tunnel ended");
+            assert_untouched(&node).await;
+            // It reads on at once (the client's upload is not held up,
+            // nor the connection's window): more datagrams go in, more
+            // than the pipe holds.
+            tokio::time::timeout(Duration::from_secs(1), async {
+                for _ in 0..16 {
+                    client
+                        .write_all(&datagram(Some(&flood), &[7; 100]))
+                        .await
+                        .unwrap();
+                }
+            })
+            .await
+            .expect("the blocked tunnel stopped reading");
+
+            let kicked = tokio::time::Instant::now();
+            kick.cancel();
+            let mut rest = Vec::new();
+            client.read_to_end(&mut rest).await.unwrap();
+            assert!(
+                kicked.elapsed() < Duration::from_secs(1),
+                "{:?}",
+                kicked.elapsed()
+            );
+            // What was queued of the blocked reply, if anything; no reply
+            // after it.
+            assert!(rest.len() <= 1 + 16 + 2 + 2 + 1000, "{}", rest.len());
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(
+                bt_tunnel(&server, Way::V2PerPacket, cancel.clone(), stream, &ended),
+                client
+            )
+        })
+        .await
+        .expect("timed out");
+        // The tunnel ends as blocked, however the blackhole ended.
+        assert!(result.unwrap_err().is::<crate::core::BitTorrentBlocked>());
+    }
+
+    /// A stream whose writes wait from the start, until it is read once
+    /// `armed`: the read that brings a tunnel its BitTorrent lets the reply
+    /// blocked on it go on at the very moment the tunnel finds it.
+    struct ReadOpensWrite {
+        inner: DuplexStream,
+        armed: Arc<AtomicBool>,
+        open: bool,
+        writer: Option<std::task::Waker>,
+        blocked: Arc<tokio::sync::Notify>,
+    }
+
+    impl AsyncRead for ReadOpensWrite {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            let before = buf.filled().len();
+            let read = Pin::new(&mut self.inner).poll_read(cx, buf);
+            if buf.filled().len() > before && self.armed.load(Ordering::SeqCst) && !self.open {
+                self.open = true;
+                if let Some(writer) = self.writer.take() {
+                    writer.wake();
+                }
+            }
+            read
+        }
+    }
+
+    impl AsyncWrite for ReadOpensWrite {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            if !self.open {
+                self.writer = Some(cx.waker().clone());
+                self.blocked.notify_one();
+                return Poll::Pending;
+            }
+            Pin::new(&mut self.inner).poll_write(cx, buf)
+        }
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_flush(cx)
+        }
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    /// A reply blocked on its write is dropped even when the client takes
+    /// it at the very moment the tunnel is found sending BitTorrent: none of
+    /// it reaches the client, nor counts as traffic.
+    #[tokio::test]
+    async fn uot_bittorrent_drops_a_reply_the_client_takes_as_it_is_blocked() {
+        let echo = address(spawn_udp_echo("127.0.0.1:0").await);
+        let node = udp_sink("127.0.0.1:0").await;
+        let to_node = address(node.local_addr().unwrap());
+        let router = Arc::new(DirectRouter::with_cache(false, DnsCache::new()));
+        let stats = Arc::new(Traffic::default());
+        let server = bt_server(true, Duration::from_secs(60), router, stats.clone());
+        let cancel = CancellationToken::new();
+        let (mut client, inner) = tokio::io::duplex(4096);
+        let armed = Arc::new(AtomicBool::new(false));
+        let blocked = Arc::new(tokio::sync::Notify::new());
+        let stream = ReadOpensWrite {
+            inner,
+            armed: armed.clone(),
+            open: false,
+            writer: None,
+            blocked: blocked.clone(),
+        };
+        let kick = cancel.clone();
+        let client = async {
+            let request = [v2_request(false, &echo), datagram(Some(&echo), b"go")].concat();
+            client.write_all(&request).await.unwrap();
+            // The echo's reply is being written, and waits.
+            blocked.notified().await;
+            armed.store(true, Ordering::SeqCst);
+            client
+                .write_all(&datagram(Some(&to_node), DHT_PING))
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert_untouched(&node).await;
+            kick.cancel();
+            let mut rest = Vec::new();
+            client.read_to_end(&mut rest).await.unwrap();
+            assert!(rest.is_empty(), "{rest:?}");
+        };
+        let log = ConnectionLog::new(None, 42, 7, PEER.parse().unwrap(), "h2");
+        let peer = PEER.parse().unwrap();
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(
+                handle_uot_stream(
+                    stream,
+                    UotVersion::V2,
+                    &server,
+                    42,
+                    peer,
+                    cancel.clone(),
+                    &log
+                ),
+                client
+            )
+        })
+        .await
+        .expect("timed out");
+        assert!(result.unwrap_err().is::<crate::core::BitTorrentBlocked>());
+        assert_eq!(stats.download.load(Ordering::Relaxed), 0);
+    }
+
+    /// A target's datagram is checked when the tunnel's routes do not keep
+    /// the target: its first, and its first again once its entry expired or
+    /// was evicted; a target kept is not checked again, and one blocked is
+    /// neither routed nor kept. Without a datagram (BitTorrent not blocked)
+    /// nothing is checked.
+    #[tokio::test(start_paused = true)]
+    async fn udp_routes_check_bittorrent_on_a_miss_alone() {
+        let router = PortRouter::new(1, 2);
+        let server = test_server(router.clone(), mock_dns(&[]), Arc::default());
+        let mut routes = UdpRoutes::default();
+        let target = Address::IPv4([192, 0, 2, 1], 6881);
+        let other = Address::IPv4([192, 0, 2, 2], 6881);
+        let blocked = Err(UdpDrop::BitTorrent);
+
+        assert!(routes.route(&server, &target, Some(b"hello")).await.is_ok());
+        assert!(routes.route(&server, &target, Some(DHT_PING)).await.is_ok());
+        assert_eq!(routes.route(&server, &other, Some(DHT_PING)).await, blocked);
+        assert_eq!(routes.route(&server, &other, Some(DHT_PING)).await, blocked);
+        assert!(routes.route(&server, &other, None).await.is_ok());
+        assert_eq!(router.routed(), 2, "a blocked one was routed");
+
+        tokio::time::advance(UDP_ROUTE_CACHE_TTL).await;
+        assert_eq!(
+            routes.route(&server, &target, Some(DHT_PING)).await,
+            blocked
+        );
+
+        assert!(routes.route(&server, &target, Some(b"hello")).await.is_ok());
+        for port in 1000..1000 + UDP_ROUTE_CACHE_CAPACITY as u16 {
+            tokio::time::advance(Duration::from_millis(1)).await;
+            routes
+                .route(&server, &Address::IPv4([192, 0, 2, 3], port), None)
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            routes.route(&server, &target, Some(DHT_PING)).await,
+            blocked
+        );
+    }
+
+    /// With BitTorrent not blocked, a DHT ping goes out like any datagram,
+    /// in every way a client sends.
+    #[tokio::test]
+    async fn uot_bittorrent_is_relayed_when_not_blocked() {
+        for way in WAYS {
+            let node = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let to_node = address(node.local_addr().unwrap());
+            let router = Arc::new(DirectRouter::with_cache(false, DnsCache::new()));
+            let server = bt_server(false, Duration::from_secs(5), router, Arc::default());
+            let (client, stream) = tokio::io::duplex(64 * 1024);
+            let frames = way.frames(&to_node, &[DHT_PING]);
+            let ended = AtomicBool::new(false);
+            let client = async {
+                let mut client = client;
+                client.write_all(&frames).await.unwrap();
+                let mut buf = [0u8; 256];
+                let (n, _) = node.recv_from(&mut buf).await.unwrap();
+                assert_eq!(&buf[..n], DHT_PING, "{way:?}");
+                client.shutdown().await.unwrap();
+                let mut rest = Vec::new();
+                client.read_to_end(&mut rest).await.unwrap();
+            };
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::join!(
+                    bt_tunnel(&server, way, CancellationToken::new(), stream, &ended),
+                    client
+                )
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{way:?}: timed out"));
+            result.unwrap();
+        }
     }
 }

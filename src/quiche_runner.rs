@@ -1368,6 +1368,7 @@ mod tests {
                         tcp_backlog: 1024,
                         tcp_nodelay: true,
                         max_connections: 64,
+                        block_bittorrent: true,
                     })
                     .dns_cache(dns_cache)
                     .build(),
@@ -1470,6 +1471,165 @@ mod tests {
             h3_round_trip(&mut b).await;
             h3_round_trip(&mut a_renewed).await;
             assert_eq!(server.conn_manager.connection_count(), 2);
+            server_task.abort();
+        }
+
+        /// One naive frame of `data`: padded (`[2B length][1B padding
+        /// length][data]`, no padding) for a stream's first eight, raw after.
+        fn naive_frame(sent: &mut usize, data: &[u8]) -> bytes::Bytes {
+            *sent += 1;
+            if *sent > 8 {
+                return bytes::Bytes::copy_from_slice(data);
+            }
+            let mut frame = (data.len() as u16).to_be_bytes().to_vec();
+            frame.push(0);
+            frame.extend_from_slice(data);
+            bytes::Bytes::from(frame)
+        }
+
+        /// BitTorrent blocking (on by default) through the H3 server: a TCP
+        /// tunnel that starts with the BitTorrent handshake ends, the target
+        /// having echoed nothing; a UoT tunnel whose first datagram is a DHT
+        /// ping sends nothing out and gets nothing back, and stays for as
+        /// long as the client keeps sending, past the idle timeout, then
+        /// ends once it stops. The connection goes on: a new tunnel relays.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn quiche_h3_bittorrent_is_blocked_and_the_connection_goes_on() {
+            use crate::core::hooks::{Authenticator, DirectRouter, StatsCollector};
+            use crate::core::{Server, UserId};
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+            struct AnyUser;
+            impl Authenticator for AnyUser {
+                fn authenticate(&self, _credential: &str) -> Option<UserId> {
+                    Some(1)
+                }
+            }
+            struct NoopStats;
+            impl StatsCollector for NoopStats {
+                fn record_request(&self, _user_id: UserId) {}
+                fn record_upload(&self, _user_id: UserId, _bytes: u64) {}
+                fn record_download(&self, _user_id: UserId, _bytes: u64) {}
+            }
+
+            install_crypto();
+            let (cert_file, key_file, cert_der) = gen_cert_files();
+            let idle = Duration::from_secs(1);
+            let dns_cache = dns_cache_rs::DnsCache::new();
+            let server = Arc::new(
+                Server::builder()
+                    .authenticator(Arc::new(AnyUser))
+                    .stats(Arc::new(NoopStats))
+                    .router(Arc::new(DirectRouter::with_cache(false, dns_cache.clone())))
+                    .conn_config(crate::config::ConnConfig {
+                        idle_timeout: idle,
+                        uplink_only_timeout: Duration::from_secs(2),
+                        downlink_only_timeout: Duration::from_secs(2),
+                        connect_timeout: Duration::from_secs(1),
+                        request_timeout: Duration::from_secs(5),
+                        tls_handshake_timeout: Duration::from_secs(10),
+                        buffer_size: 32 * 1024,
+                        tcp_backlog: 1024,
+                        tcp_nodelay: true,
+                        max_connections: 64,
+                        block_bittorrent: true,
+                    })
+                    .dns_cache(dns_cache)
+                    .build(),
+            );
+            let port = std::net::UdpSocket::bind("[::]:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port();
+            let cfg = crate::config::ServerConfig {
+                port,
+                cert: Some(cert_file.path().to_path_buf()),
+                key: Some(key_file.path().to_path_buf()),
+                acl_conf_file: None,
+                data_dir: std::path::PathBuf::from("/tmp"),
+                block_private_ip: false,
+                congestion_control: CongestionControl::Cubic,
+            };
+            let server_task = tokio::spawn({
+                let server = Arc::clone(&server);
+                async move {
+                    let _ = run_h3_server_quiche(server, &cfg).await;
+                }
+            });
+            let echo = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let echo_port = echo.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                while let Ok((mut stream, _)) = echo.accept().await {
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 1024];
+                        while let Ok(n) = stream.read(&mut buf).await {
+                            if n == 0 || stream.write_all(&buf[..n]).await.is_err() {
+                                break;
+                            }
+                        }
+                    });
+                }
+            });
+            let node = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let node_port = node.local_addr().unwrap().port();
+            let addr: std::net::SocketAddr = format!("[::1]:{port}").parse().unwrap();
+            let client = h3_client(cert_der, addr).await;
+
+            // TCP: the handshake.
+            let (status, mut tcp) =
+                h3_connect_as(&client, &format!("127.0.0.1:{echo_port}"), "any").await;
+            assert_eq!(status, http::StatusCode::OK);
+            let mut sent = 0;
+            let handshake = b"\x13BitTorrent protocol\0\0\0\0\0\x10\0\x05";
+            tcp.send_data(naive_frame(&mut sent, handshake))
+                .await
+                .unwrap();
+            let echoed = tokio::time::timeout(Duration::from_secs(5), async {
+                let mut echoed = 0;
+                while let Ok(Some(chunk)) = tcp.recv_data().await {
+                    echoed += bytes::Buf::remaining(&chunk);
+                }
+                echoed
+            })
+            .await
+            .expect("the tunnel that sent the handshake went on");
+            assert_eq!(echoed, 0, "the target echoed the handshake");
+
+            // UoT, per-packet: a DHT ping first.
+            let (status, mut uot) =
+                h3_connect_as(&client, "sp.v2.udp-over-tcp.arpa:0", "any").await;
+            assert_eq!(status, http::StatusCode::OK);
+            let to_node = |payload: &[u8]| {
+                let mut datagram = vec![0x00, 127, 0, 0, 1];
+                datagram.extend_from_slice(&node_port.to_be_bytes());
+                datagram.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+                datagram.extend_from_slice(payload);
+                datagram
+            };
+            let mut sent = 0;
+            let mut first = vec![0x00, 0x01, 127, 0, 0, 1];
+            first.extend_from_slice(&node_port.to_be_bytes());
+            first.extend(to_node(b"d1:ad2:id20:\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11e1:q4:ping1:t2:aa1:y1:qe"));
+            uot.send_data(naive_frame(&mut sent, &first)).await.unwrap();
+            let sending = tokio::time::Instant::now();
+            while sending.elapsed() < idle + idle / 2 {
+                uot.send_data(naive_frame(&mut sent, &to_node(b"more")))
+                    .await
+                    .unwrap();
+                let answered =
+                    tokio::time::timeout(Duration::from_millis(100), uot.recv_data()).await;
+                assert!(answered.is_err(), "the blocked tunnel answered or ended");
+            }
+            assert!(
+                h3_ends_within(&mut uot, 3 * idle).await,
+                "the blocked tunnel did not idle out"
+            );
+            let mut buf = [0u8; 256];
+            assert!(node.try_recv_from(&mut buf).is_err(), "a datagram went out");
+
+            // The connection goes on.
+            let _tunnel = h3_open(&client, echo_port, "any").await;
             server_task.abort();
         }
 

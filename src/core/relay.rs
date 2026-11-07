@@ -18,6 +18,7 @@
 //! `idle_timeout` — which only fires when *both* directions are silent —
 //! plus the QUIC/TCP transport idle timeouts are the sole safety nets.
 
+use acl_engine_rs::sniff::bittorrent::TcpGate;
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
@@ -42,6 +43,41 @@ impl std::fmt::Display for RelayTermination {
             Self::Error => f.write_str("error"),
         }
     }
+}
+
+/// What a relay fails with when what the client sends is BitTorrent (see
+/// [`copy_bidirectional_with_stats`]).
+#[derive(Debug)]
+pub struct BitTorrentBlocked;
+
+impl std::fmt::Display for BitTorrentBlocked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("BitTorrent blocked")
+    }
+}
+
+impl std::error::Error for BitTorrentBlocked {}
+
+impl BitTorrentBlocked {
+    /// Whether `error` is the relay's [`BitTorrentBlocked`].
+    pub fn is(error: &io::Error) -> bool {
+        error.get_ref().is_some_and(|e| e.is::<Self>())
+    }
+}
+
+/// Passes `chunk`, what the client has just sent, through `gate`, if
+/// there is one, and returns whether it is BitTorrent; the gate goes once
+/// it is done.
+#[inline]
+fn blocked(gate: &mut Option<TcpGate>, chunk: &[u8]) -> bool {
+    let Some(open) = gate else {
+        return false;
+    };
+    let blocked = open.check(chunk);
+    if open.is_done() {
+        *gate = None;
+    }
+    blocked
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -102,11 +138,16 @@ impl DirectionalBuffer {
         self.amt
     }
 
+    /// Copies from `reader` into `writer`. With a `gate`, each read's new
+    /// bytes go through it once, as they are read (not each time a short or
+    /// pending write writes them again), and BitTorrent fails the copy with
+    /// [`BitTorrentBlocked`] before any of them is written.
     fn poll_copy<R: AsyncRead, W: AsyncWrite>(
         &mut self,
         cx: &mut Context<'_>,
         mut reader: Pin<&mut R>,
         mut writer: Pin<&mut W>,
+        gate: &mut Option<TcpGate>,
     ) -> Poll<io::Result<()>> {
         if self.shutdown_done {
             return Poll::Ready(Ok(()));
@@ -138,6 +179,15 @@ impl DirectionalBuffer {
                                     if n == 0 {
                                         self.read_done = true;
                                     } else {
+                                        // Only what this read added; what
+                                        // is still to be written went
+                                        // through the gate when read.
+                                        let added = &self.buf[self.cap..self.cap + n];
+                                        if blocked(gate, added) {
+                                            return Poll::Ready(Err(io::Error::other(
+                                                BitTorrentBlocked,
+                                            )));
+                                        }
                                         self.cap += n;
                                     }
                                 }
@@ -172,6 +222,9 @@ impl DirectionalBuffer {
             if n == 0 {
                 self.read_done = true;
             } else {
+                if blocked(gate, &self.buf[..n]) {
+                    return Poll::Ready(Err(io::Error::other(BitTorrentBlocked)));
+                }
                 self.pos = 0;
                 self.cap = n;
             }
@@ -193,6 +246,11 @@ pub async fn copy_bidirectional_with_stats<A, B>(
     // sing-box / NaiveProxy client closing its QUIC upload stream after a GET
     // request does not cause origin servers to truncate their response.
     suppress_a_to_b_shutdown: bool,
+    // When `true`, what A (the client) sends goes through a BitTorrent gate
+    // (`acl_engine_rs::sniff::bittorrent`) before it reaches B, until its
+    // first 4 KiB decide; nothing is held back for it, and BitTorrent fails
+    // the relay with `BitTorrentBlocked`, its last read unwritten.
+    block_bittorrent: bool,
 ) -> io::Result<CopyResult>
 where
     A: AsyncRead + AsyncWrite + Unpin,
@@ -208,6 +266,7 @@ where
 
     let mut a_to_b = DirectionalBuffer::new(buffer_size, suppress_a_to_b_shutdown);
     let mut b_to_a = DirectionalBuffer::new(buffer_size, false);
+    let mut gate = block_bittorrent.then(TcpGate::new);
 
     let idle_timeout = tokio::time::Duration::from_secs(idle_timeout_secs);
     let idle_sleep = tokio::time::sleep(idle_timeout);
@@ -220,7 +279,7 @@ where
         let b_bytes_before = b_to_a.bytes_transferred();
 
         if !a_to_b.is_done() {
-            match a_to_b.poll_copy(cx, Pin::new(&mut *a), Pin::new(&mut *b)) {
+            match a_to_b.poll_copy(cx, Pin::new(&mut *a), Pin::new(&mut *b), &mut gate) {
                 Poll::Ready(Ok(())) | Poll::Pending => {}
                 Poll::Ready(Err(e)) => {
                     termination = RelayTermination::Error;
@@ -230,7 +289,7 @@ where
         }
 
         if !b_to_a.is_done() {
-            match b_to_a.poll_copy(cx, Pin::new(&mut *b), Pin::new(&mut *a)) {
+            match b_to_a.poll_copy(cx, Pin::new(&mut *b), Pin::new(&mut *a), &mut None) {
                 Poll::Ready(Ok(())) | Poll::Pending => {}
                 Poll::Ready(Err(e)) => {
                     termination = RelayTermination::Error;
@@ -300,10 +359,19 @@ mod tests {
         let mut client = Cursor::new(data.to_vec());
         let mut remote = Cursor::new(Vec::new());
 
-        let result =
-            copy_bidirectional_with_stats(&mut client, &mut remote, 300, 2, 5, 1024, None, false)
-                .await
-                .unwrap();
+        let result = copy_bidirectional_with_stats(
+            &mut client,
+            &mut remote,
+            300,
+            2,
+            5,
+            1024,
+            None,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
 
         assert!(result.completed);
         assert!(result.a_to_b > 0);
@@ -363,6 +431,7 @@ mod tests {
                 1024,
                 None,
                 false,
+                false,
             )
             .await
         });
@@ -386,10 +455,19 @@ mod tests {
         let mut client = NeverEofSink;
         let mut remote = NeverEofSink;
 
-        let result =
-            copy_bidirectional_with_stats(&mut client, &mut remote, 3, 100, 100, 1024, None, false)
-                .await
-                .unwrap();
+        let result = copy_bidirectional_with_stats(
+            &mut client,
+            &mut remote,
+            3,
+            100,
+            100,
+            1024,
+            None,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
 
         assert_eq!(result.termination, RelayTermination::IdleTimeout);
     }
@@ -428,6 +506,7 @@ mod tests {
             5,
             1024,
             Some((1, Arc::clone(&collector) as Arc<dyn StatsCollector>)),
+            false,
             false,
         )
         .await
@@ -506,7 +585,7 @@ mod tests {
             let mut b = PendingFlushWriter;
             copy_bidirectional_with_stats(
                 &mut a, &mut b, 1, // idle_timeout = 1 s
-                10, 10, 1024, None, false,
+                10, 10, 1024, None, false, false,
             )
             .await
         });
@@ -657,6 +736,7 @@ mod tests {
             4096,
             None,
             false, // suppress_a_to_b_shutdown = false → relay DOES send FIN
+            false, // block_bittorrent
         )
         .await;
 
@@ -733,7 +813,8 @@ mod tests {
             30, // downlink_only_timeout
             4096,
             None,
-            true, // suppress_a_to_b_shutdown = true → do NOT send FIN to server
+            true,  // suppress_a_to_b_shutdown = true → do NOT send FIN to server
+            false, // block_bittorrent
         )
         .await
         .unwrap();
@@ -809,6 +890,7 @@ mod tests {
                 &mut a, &mut b, 300, // idle_timeout
                 1, 1, // (ignored) historical half-close timeouts
                 4096, None, false, // suppress=false → propagate FIN
+                false, // block_bittorrent
             )
             .await
         });
@@ -830,5 +912,162 @@ mod tests {
              pause — no half-close timer should be cutting it off",
         );
         assert!(received > 0, "client must receive the server's ACK");
+    }
+
+    // ── BitTorrent blocking ─────────────────────────────────────────────────
+
+    /// A BitTorrent handshake (BEP 3) as far as the reserved bytes.
+    const BT_HANDSHAKE: &[u8] = b"\x13BitTorrent protocol\0\0\0\0\0\x10\0\x05";
+
+    /// Gives one chunk per read, then nothing (no EOF).
+    struct Chunks(std::collections::VecDeque<&'static [u8]>);
+
+    impl AsyncRead for Chunks {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            match self.0.pop_front() {
+                Some(chunk) => {
+                    buf.put_slice(chunk);
+                    Poll::Ready(Ok(()))
+                }
+                None => Poll::Pending,
+            }
+        }
+    }
+
+    impl AsyncWrite for Chunks {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            b: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Ok(b.len()))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// A target that takes one byte per write, and makes every other write
+    /// wait (waking itself at once), or takes everything with `fast`; it
+    /// never sends anything.
+    #[derive(Default)]
+    struct Trickle {
+        received: Vec<u8>,
+        wait: bool,
+        fast: bool,
+    }
+
+    impl AsyncRead for Trickle {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    impl AsyncWrite for Trickle {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            b: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            if self.fast {
+                self.received.extend_from_slice(b);
+                return Poll::Ready(Ok(b.len()));
+            }
+            self.wait = !self.wait;
+            if self.wait {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            self.received.push(b[0]);
+            Poll::Ready(Ok(1))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// Relays `chunks` from the client to `target`, with BitTorrent blocked
+    /// or not, until the relay ends or has been idle for a moment.
+    async fn relay_chunks(
+        chunks: &[&'static [u8]],
+        target: &mut Trickle,
+        block: bool,
+    ) -> Option<io::Result<CopyResult>> {
+        let mut client = Chunks(chunks.iter().copied().collect());
+        let relay =
+            copy_bidirectional_with_stats(&mut client, target, 300, 2, 5, 1024, None, false, block);
+        tokio::time::timeout(std::time::Duration::from_millis(200), relay)
+            .await
+            .ok()
+    }
+
+    /// A handshake split over reads is blocked however the writes to the
+    /// target go: each read's new bytes go through the gate once, the main
+    /// read's and those a read appends while a write waits alike, not each
+    /// time a short or pending write writes them again (which would make the
+    /// gate see `\x13Bit\x13Bit…` and let it through). Nothing of the read
+    /// that completed it is written.
+    #[tokio::test]
+    async fn bittorrent_is_blocked_however_the_writes_go() {
+        let chunks: &[&'static [u8]] = &[
+            &BT_HANDSHAKE[..4],
+            &BT_HANDSHAKE[4..11],
+            &BT_HANDSHAKE[11..],
+        ];
+        let bytes: Vec<&'static [u8]> = BT_HANDSHAKE.chunks(1).collect();
+        for (chunks, fast, sent) in [
+            (chunks, true, Some(11)),
+            (&bytes[..], true, Some(19)),
+            (chunks, false, None),
+            (&bytes[..], false, None),
+        ] {
+            let mut target = Trickle {
+                fast,
+                ..Trickle::default()
+            };
+            let ended = relay_chunks(chunks, &mut target, true).await;
+            let error = match ended {
+                Some(Err(e)) => e,
+                other => panic!("{} chunks, fast {fast}: {other:?}", chunks.len()),
+            };
+            assert!(BitTorrentBlocked::is(&error), "{error}");
+            let got = &target.received;
+            match sent {
+                Some(sent) => assert_eq!(got, &BT_HANDSHAKE[..sent]),
+                None => assert!(BT_HANDSHAKE.starts_with(got) && got.len() < 19, "{got:?}"),
+            }
+        }
+    }
+
+    /// With BitTorrent not blocked there is no gate: the handshake goes to
+    /// the target like anything else.
+    #[tokio::test]
+    async fn bittorrent_is_relayed_when_not_blocked() {
+        let mut target = Trickle {
+            fast: true,
+            ..Trickle::default()
+        };
+        let ended = relay_chunks(
+            &[&BT_HANDSHAKE[..4], &BT_HANDSHAKE[4..]],
+            &mut target,
+            false,
+        )
+        .await;
+        assert!(ended.is_none(), "the relay ended: {ended:?}");
+        assert_eq!(target.received, BT_HANDSHAKE);
     }
 }

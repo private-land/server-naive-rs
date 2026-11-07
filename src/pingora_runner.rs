@@ -311,6 +311,7 @@ mod tests {
             tcp_backlog: 1024,
             tcp_nodelay: true,
             max_connections: 4096,
+            block_bittorrent: true,
         }
     }
 
@@ -721,6 +722,157 @@ mod tests {
         expected.extend_from_slice(b"ping");
         assert_eq!(reply, expected);
         let _ = send_stream.send_data(bytes::Bytes::new(), true);
+    }
+
+    /// One naive frame of `data`: padded (`[2B length][1B padding length]
+    /// [data]`, no padding) for a stream's first eight, raw after.
+    fn naive_frame(sent: &mut usize, data: &[u8]) -> bytes::Bytes {
+        *sent += 1;
+        if *sent > 8 {
+            return bytes::Bytes::copy_from_slice(data);
+        }
+        let mut frame = (data.len() as u16).to_be_bytes().to_vec();
+        frame.push(0);
+        frame.extend_from_slice(data);
+        bytes::Bytes::from(frame)
+    }
+
+    /// The bytes the response body brings before it ends (END_STREAM or a
+    /// reset), or `None` if it has not ended within `limit`.
+    async fn body_until_end(body: &mut h2::RecvStream, limit: Duration) -> Option<usize> {
+        let end = async {
+            let mut received = 0;
+            while let Some(Ok(chunk)) = body.data().await {
+                let _ = body.flow_control().release_capacity(chunk.len());
+                received += chunk.len();
+            }
+            received
+        };
+        tokio::time::timeout(limit, end).await.ok()
+    }
+
+    /// BitTorrent blocking (on by default) through the H2 server: a TCP
+    /// tunnel that starts with the BitTorrent handshake ends, the target
+    /// having echoed nothing; a UoT tunnel whose first datagram is a DHT
+    /// ping sends nothing out and gets nothing back, and stays for as long
+    /// as the client keeps sending, past the idle timeout, then ends once
+    /// it stops. The connection goes on: a new tunnel relays.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pingora_h2_bittorrent_is_blocked_and_the_connection_goes_on() {
+        let echo = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_port = echo.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            while let Ok((mut stream, _)) = echo.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    while let Ok(n) = stream.read(&mut buf).await {
+                        if n == 0 || stream.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        let node = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let node_port = node.local_addr().unwrap().port();
+
+        install_crypto();
+        let (cert_file, key_file, cert_der) = gen_cert_files();
+        let port = pre_bind_port();
+        let idle = Duration::from_secs(1);
+        let dns_cache = dns_cache_rs::DnsCache::new();
+        let server = Arc::new(
+            Server::builder()
+                .authenticator(Arc::new(AcceptAllAuth))
+                .stats(Arc::new(NoopStats))
+                .router(Arc::new(DirectRouter::with_cache(false, dns_cache.clone())))
+                .conn_config(ConnConfig {
+                    idle_timeout: idle,
+                    ..test_conn_config()
+                })
+                .dns_cache(dns_cache)
+                .build(),
+        );
+        let cfg = make_test_server_config(port, cert_file.path(), key_file.path());
+        let _pingora_thread = spawn_pingora(server, cfg, CancellationToken::new());
+        wait_for_port(port, Duration::from_secs(10)).await;
+        let mut client = h2_client(port, cert_der).await;
+
+        // TCP: the handshake.
+        let (mut body, mut send) = h2_connect(&mut client, echo_port).await;
+        let mut sent = 0;
+        let handshake = b"\x13BitTorrent protocol\0\0\0\0\0\x10\0\x05";
+        send.send_data(naive_frame(&mut sent, handshake), false)
+            .unwrap();
+        let echoed = body_until_end(&mut body, Duration::from_secs(5))
+            .await
+            .expect("the tunnel that sent the handshake went on");
+        assert_eq!(echoed, 0, "the target echoed the handshake");
+
+        // UoT, per-packet: a DHT ping first.
+        let req = http::Request::builder()
+            .method(http::Method::CONNECT)
+            .uri("sp.v2.udp-over-tcp.arpa:0")
+            .header("padding", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+            .header("proxy-authorization", "Basic dXNlcjp1dWlk")
+            .body(())
+            .unwrap();
+        let mut ready = client.clone().ready().await.expect("h2 ready");
+        let (resp, mut send) = ready.send_request(req, false).expect("send_request");
+        let resp = tokio::time::timeout(Duration::from_secs(5), resp)
+            .await
+            .expect("recv_response timeout")
+            .expect("recv_response error");
+        assert_eq!(resp.status(), http::StatusCode::OK);
+        let mut body = resp.into_body();
+        let to_node = |payload: &[u8]| {
+            let mut datagram = vec![0x00, 127, 0, 0, 1];
+            datagram.extend_from_slice(&node_port.to_be_bytes());
+            datagram.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+            datagram.extend_from_slice(payload);
+            datagram
+        };
+        let mut sent = 0;
+        let mut first = vec![0x00, 0x01, 127, 0, 0, 1];
+        first.extend_from_slice(&node_port.to_be_bytes());
+        first.extend(to_node(b"d1:ad2:id20:\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11e1:q4:ping1:t2:aa1:y1:qe"));
+        send.send_data(naive_frame(&mut sent, &first), false)
+            .unwrap();
+        let sending = tokio::time::Instant::now();
+        while sending.elapsed() < idle + idle / 2 {
+            send.send_data(naive_frame(&mut sent, &to_node(b"more")), false)
+                .unwrap();
+            assert_eq!(
+                body_until_end(&mut body, Duration::from_millis(100)).await,
+                None,
+                "the blocked tunnel answered or ended"
+            );
+        }
+        assert_eq!(
+            body_until_end(&mut body, 3 * idle).await,
+            Some(0),
+            "the blocked tunnel did not idle out"
+        );
+        let mut buf = [0u8; 256];
+        assert!(node.try_recv_from(&mut buf).is_err(), "a datagram went out");
+
+        // The connection goes on.
+        let (mut body, mut send) = h2_connect(&mut client, echo_port).await;
+        let mut sent = 0;
+        send.send_data(naive_frame(&mut sent, b"ping"), false)
+            .unwrap();
+        let mut received = Vec::new();
+        while received.len() < 7 {
+            let chunk = tokio::time::timeout(Duration::from_secs(5), body.data())
+                .await
+                .expect("no echo")
+                .expect("the new tunnel ended")
+                .expect("body error");
+            let _ = body.flow_control().release_capacity(chunk.len());
+            received.extend_from_slice(&chunk);
+        }
+        assert_eq!(&received[3..7], b"ping");
     }
 
     /// An h2 client of a server on `port` trusting `cert_der`, with a large

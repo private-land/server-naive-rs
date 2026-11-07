@@ -53,6 +53,7 @@ server-naive-agent \
 | `--buffer_size` | `X_PANDA_NAIVE_BUFFER_SIZE` | `32768` | Relay buffer size in bytes |
 | `--tcp_backlog` | `X_PANDA_NAIVE_TCP_BACKLOG` | `1024` | TCP listen backlog |
 | `--tcp_nodelay` | `X_PANDA_NAIVE_TCP_NODELAY` | `true` | Enable TCP_NODELAY. `--tcp_nodelay false` (or `=false`) turns it off; the flag alone means `true` |
+| `--block_bittorrent` | `X_PANDA_NAIVE_BLOCK_BITTORRENT` | `true` | Block BitTorrent: the handshake and HTTP tracker announces in CONNECT tunnels, DHT, UDP tracker connects and uTP in UDP-over-TCP, so that clients cannot join swarms from the node's address (see [BitTorrent blocking](#bittorrent-blocking)). `--block_bittorrent false` (or `=false`) turns it off; the flag alone means `true` |
 | `--fetch_users_interval` | `X_PANDA_NAIVE_FETCH_USERS_INTERVAL` | `60s` | User sync interval |
 | `--report_traffics_interval` | `X_PANDA_NAIVE_REPORT_TRAFFICS_INTERVAL` | `100s` | Traffic report interval |
 | `--heartbeat_interval` | `X_PANDA_NAIVE_HEARTBEAT_INTERVAL` | `180s` | Heartbeat interval |
@@ -121,6 +122,25 @@ The names are examples. The agent only binds the sockets to the device; DNS look
 - **No fallback**: a datagram that cannot leave through its outbound is dropped (per-packet) or ends the tunnel (connect mode); it never leaves from a plain socket instead.
 - **A device that goes away**: a socket bound to a deleted device never sends again, even once a device of that name is back. In per-packet mode the socket is closed after its failed send, and the outbound's next datagram binds a new one, which works again once the device is back; a device that is only down keeps its socket, whose datagrams are dropped until the device is up. A connect-mode tunnel ends on a failed send, as on any. Meanwhile nothing goes out by another route.
 - **A bind address only sets the source.** Which route a datagram takes is up to the system's rules for that source: with the device down (and, for IPv6, deleted) the kernel sends source-bound datagrams by the main table, by the default route, and TCP does the same. Only `bindDevice` keeps traffic on the device.
+
+### BitTorrent blocking
+
+Copyright monitors join popular swarms, note the addresses that trade with them and send notices to the hosting provider: a client downloading through the node shows the node's address. With `--block_bittorrent` (on by default) clients cannot join swarms from the node: what a client needs to find peers (the DHT, UDP and HTTP tracker requests) and plain peer connections are recognized by their first bytes (`acl_engine_rs::sniff::bittorrent`) and stopped, over H2 and H3 alike. The switch is read once per tunnel.
+
+- **CONNECT tunnels.** The client's upload goes through a check before it reaches the target, each read as it comes in (the bytes a read adds while a write to the target waits included), until the first 4 KiB decide. Nothing is held back: what is not decided yet goes on at once. The BitTorrent handshake and an HTTP announce (a `GET` whose query has `info_hash` and `peer_id`) end the tunnel and close the target. The client had its `200` before the target was dialed, and the tunnel's `client target connected` line is logged (at `info`) before anything is checked, so blocked tunnels show in the connection log too.
+- **UDP-over-TCP.** A datagram is checked for a DHT message, a UDP tracker connect or a uTP connection request: in connect mode the tunnel's first one, before it is sent (its target was routed, and its socket opened, as the tunnel opened); in per-packet mode (v1, and v2 per-packet) a target's first one, before it is routed or sent, "first" per the tunnel's route cache (32 targets, 30 seconds): a target is checked again once its entry has expired or was evicted. A tunnel found sending BitTorrent drops that datagram and every later one, to any target, closes its sockets at once (an outbound's too), and drops a reply still being written to the client, but stays, without a FIN, reading what the client sends until the client stops for `--conn_idle_timeout` (or its stream ends, or a kick comes): a client whose tunnel ended would open the next one with its next datagram. Dropped datagrams count as activity, not traffic.
+- **HTTPS trackers and encrypted peer connections** (MSE/PE) look like any other TLS or random bytes. Without the DHT and plain trackers a client finds few peers; HTTPS trackers are blocked by name with an ACL rule, first in the list:
+
+  ```yaml
+  acl:
+    inline:
+      - reject(geosite:category-public-tracker)
+      - direct(all)
+  ```
+
+  The node's geosite file is in sing format, where a category it does not have fails the whole ACL at startup; `category-public-tracker` is in the MetaCubeX file the node downloads. A client that already knows peers (from an earlier session, or added by hand) still reaches them over MSE once its plain connections are cut.
+- **Cost.** Traffic that is not BitTorrent waits for nothing: no data is held, no dial is delayed. A tunnel decided by its first read, as almost all are, allocates nothing for the check, and each later read costs one branch; a check takes a few nanoseconds. With the switch off, nothing is checked.
+- **Logs.** Each blocked tunnel is logged at `debug`, `BitTorrent blocked` with its target (a BitTorrent client tries many times a minute).
 
 ### Connection logs
 

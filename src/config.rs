@@ -136,6 +136,21 @@ pub struct CliArgs {
     )]
     pub block_private_ip: bool,
 
+    /// Block BitTorrent: its handshake and HTTP tracker announces on TCP
+    /// tunnels, DHT, UDP tracker connects and uTP on UDP-over-TCP, so that
+    /// clients cannot join swarms from the node's address. HTTPS trackers
+    /// are left to the ACL (geosite:category-public-tracker).
+    /// `--block_bittorrent false` turns it off; the flag alone means true.
+    #[arg(
+        long,
+        env = "X_PANDA_NAIVE_BLOCK_BITTORRENT",
+        default_value_t = true,
+        action = clap::ArgAction::Set,
+        num_args = 0..=1,
+        default_missing_value = "true"
+    )]
+    pub block_bittorrent: bool,
+
     /// Force refresh geoip and geosite databases on startup
     #[arg(
         long = "refresh_geodata",
@@ -430,6 +445,8 @@ pub struct ConnConfig {
     pub tcp_backlog: i32,
     pub tcp_nodelay: bool,
     pub max_connections: usize,
+    /// Block BitTorrent (see `--block_bittorrent`); read once per tunnel.
+    pub block_bittorrent: bool,
 }
 
 impl ConnConfig {
@@ -445,6 +462,7 @@ impl ConnConfig {
             tcp_backlog: cli.tcp_backlog,
             tcp_nodelay: cli.tcp_nodelay,
             max_connections,
+            block_bittorrent: cli.block_bittorrent,
         }
     }
 
@@ -521,6 +539,7 @@ mod tests {
             downlink_only_timeout: Duration::from_secs(30),
             max_connections: MaxConnections::Fixed(10_000),
             block_private_ip: true,
+            block_bittorrent: true,
             refresh_geodata: false,
             panel_ip_version: IpVersion::V4,
         }
@@ -551,6 +570,7 @@ mod tests {
             data_dir: PathBuf::from(DEFAULT_DATA_DIR),
             acl_conf_file: None,
             block_private_ip: true,
+            block_bittorrent: true,
             refresh_geodata: false,
             conn_idle_timeout: Duration::from_secs(300),
             tcp_connect_timeout: Duration::from_secs(5),
@@ -875,15 +895,17 @@ mod tests {
     // ── Boolean flags that default to true ──────────────────────────────────
 
     /// The boolean flags that default to true, by name.
-    const ON_BY_DEFAULT: [(&str, &str); 2] = [
+    const ON_BY_DEFAULT: [(&str, &str); 3] = [
         ("--block_private_ip", "X_PANDA_NAIVE_BLOCK_PRIVATE_IP"),
         ("--tcp_nodelay", "X_PANDA_NAIVE_TCP_NODELAY"),
+        ("--block_bittorrent", "X_PANDA_NAIVE_BLOCK_BITTORRENT"),
     ];
 
     /// What `cli` passes on for each of `ON_BY_DEFAULT`: `block_private_ip`
     /// to the `ServerConfig` the router is built from, `tcp_nodelay` to the
-    /// `ConnConfig` target sockets are set up with.
-    fn passed_on(cli: &CliArgs) -> [bool; 2] {
+    /// `ConnConfig` target sockets are set up with, `block_bittorrent` to
+    /// the `ConnConfig` the tunnels read it from.
+    fn passed_on(cli: &CliArgs) -> [bool; 3] {
         let remote = NaiveConfig {
             server_port: 443,
             network: NaiveNetwork::Tcp,
@@ -891,7 +913,11 @@ mod tests {
         };
         let server = ServerConfig::from_remote(&remote, cli).unwrap();
         let conn = ConnConfig::from_cli(cli, 1);
-        [server.block_private_ip, conn.tcp_nodelay]
+        [
+            server.block_private_ip,
+            conn.tcp_nodelay,
+            conn.block_bittorrent,
+        ]
     }
 
     /// Parses `--node 1` and `args`.

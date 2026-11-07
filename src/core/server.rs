@@ -152,6 +152,7 @@ mod tests {
             tcp_backlog: 1024,
             tcp_nodelay: true,
             max_connections: 65535,
+            block_bittorrent: true,
         }
     }
 
