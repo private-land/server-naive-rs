@@ -4,6 +4,7 @@ pub mod config;
 pub mod config_auto;
 pub mod connection_log;
 pub mod core;
+pub mod dial;
 pub mod error;
 pub mod handler;
 pub mod logger;

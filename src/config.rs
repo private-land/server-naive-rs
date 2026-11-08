@@ -179,7 +179,9 @@ pub struct CliArgs {
     #[arg(long, env = "X_PANDA_NAIVE_CONN_IDLE_TIMEOUT", default_value = "60s", value_parser = parse_duration, help_heading = "Performance")]
     pub conn_idle_timeout: Duration,
 
-    /// TCP connect timeout to target server
+    /// TCP connect timeout to target server: one budget for the whole
+    /// connect, the DNS lookup included, not one per address (a direct
+    /// connect tries at most 4 addresses, IPv4 first, 250 ms apart)
     #[arg(long, env = "X_PANDA_NAIVE_TCP_CONNECT_TIMEOUT", default_value = "5s", value_parser = parse_duration, help_heading = "Performance")]
     pub tcp_connect_timeout: Duration,
 

@@ -45,7 +45,7 @@ server-naive-agent \
 | `--panel_ip_version` | `X_PANDA_NAIVE_PANEL_IP_VERSION` | `v4` | Panel connection IP version: `v4` / `v6` / `auto` |
 | `--max_connections` | `X_PANDA_NAIVE_MAX_CONNECTIONS` | `auto` | Max concurrent connections. `auto` derives a cap from system resources; pass a positive integer to override. |
 | `--conn_idle_timeout` | `X_PANDA_NAIVE_CONN_IDLE_TIMEOUT` | `60s` | Tunnel idle timeout: a TCP tunnel ends once neither direction has moved data for this long, a UDP-over-TCP tunnel once no datagram has been relayed either way (see [UDP-over-TCP](#udp-over-tcp)) |
-| `--tcp_connect_timeout` | `X_PANDA_NAIVE_TCP_CONNECT_TIMEOUT` | `5s` | TCP connect timeout to target |
+| `--tcp_connect_timeout` | `X_PANDA_NAIVE_TCP_CONNECT_TIMEOUT` | `5s` | TCP connect timeout to target: one budget for the whole connect, including the DNS lookup a direct connect makes for a name the router did not resolve, not one per address. A plain `direct` connect tries at most 4 of the target's addresses, IPv4 first and the families alternating, the next one 250 ms after the last or at once when one fails (Happy Eyeballs, as hysteria's `auto`) |
 | `--request_timeout` | `X_PANDA_NAIVE_REQUEST_TIMEOUT` | `5s` | Request header read timeout |
 | `--tls_handshake_timeout` | `X_PANDA_NAIVE_TLS_HANDSHAKE_TIMEOUT` | `10s` | TLS handshake timeout |
 | `--uplink_only_timeout` | `X_PANDA_NAIVE_UPLINK_ONLY_TIMEOUT` | `2s` | Grace period after client closes (upload EOF) |

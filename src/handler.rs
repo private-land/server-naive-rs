@@ -17,6 +17,7 @@
 use crate::acl;
 use crate::connection_log::ConnectionLog;
 use crate::core::{copy_bidirectional_with_stats, hooks, Address, Grant, Server, UserId};
+use crate::dial::{connect_first, deadline_after, dial_order, DialError, MAX_CONNECT_ATTEMPTS};
 use crate::logger::log;
 use crate::transport::pingora_session::{run_session_bridge, BRIDGE_BUF};
 use crate::transport::quiche_stream::{H3StreamReader, H3StreamWriter};
@@ -34,6 +35,11 @@ use tokio_util::sync::CancellationToken;
 
 /// TCP keepalive interval for outbound connections.
 const TCP_KEEPALIVE_SECS: u64 = 15;
+
+/// How long a plain direct connect waits on its last attempt before it
+/// starts the next address (at once when an attempt fails), as hysteria's
+/// `auto` waits on IPv4 before it dials IPv6.
+const CONNECT_ATTEMPT_DELAY: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// Shutdown timeout — prevents infinite hang when peer is unresponsive.
 const SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
@@ -673,11 +679,10 @@ where
         .await;
     }
 
-    // Plain path: TcpStream::connect with keepalive and nodelay. When the router
-    // pre-resolved (both families possible), try each address with its own
-    // connect timeout so a dead preferred-family address falls back to the
-    // other; otherwise resolve from the address variant. connect_direct owns its
-    // per-address timeouts, so it is not wrapped here.
+    // Plain path: Happy Eyeballs, IPv4 first, over the router's resolved IPs
+    // (both families possible), else over the target's own address (a name
+    // resolved there), then keepalive and nodelay. connect_direct owns its one
+    // timeout, the lookup included, so it is not wrapped here.
     let dial = connect_direct(server, target, resolved.as_deref());
     let Some(dialed) = unless_kicked(&cancel_token, dial).await else {
         log::debug!(peer = %peer_addr, "Connection kicked");
@@ -692,7 +697,7 @@ where
     };
 
     // The peer of the socket that connected, not the first DNS candidate:
-    // connect_ip_list may have skipped dead addresses.
+    // connect_direct may have skipped dead addresses.
     log.target_connected("tcp", target, || {
         remote_stream.peer_addr().ok().map(|a| a.ip())
     });
@@ -721,61 +726,50 @@ fn apply_socket_opts(s: &TcpStream, tcp_nodelay: bool) {
     let _ = SockRef::from(s).set_tcp_keepalive(&ka);
 }
 
-/// Connect to `addr` with a per-attempt timeout, applying socket options on
-/// success. A timeout is surfaced as a `TimedOut` io error.
-async fn connect_one(
-    addr: SocketAddr,
-    tcp_nodelay: bool,
-    timeout: std::time::Duration,
-) -> std::io::Result<TcpStream> {
-    let s = tokio::time::timeout(timeout, TcpStream::connect(addr))
-        .await
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "connect timeout"))??;
-    apply_socket_opts(&s, tcp_nodelay);
-    Ok(s)
-}
-
-/// Try each IP in order, giving **each** attempt its own `per_addr_timeout` so a
-/// dead (refused or black-holed) address is skipped and a later live one still
-/// connects. Returns the last error if all fail.
-async fn connect_ip_list(
-    ips: &[IpAddr],
-    port: u16,
-    tcp_nodelay: bool,
-    per_addr_timeout: std::time::Duration,
-) -> std::io::Result<TcpStream> {
-    let mut last_err = None;
-    for ip in ips {
-        match connect_one(SocketAddr::new(*ip, port), tcp_nodelay, per_addr_timeout).await {
-            Ok(s) => return Ok(s),
-            Err(e) => last_err = Some(e),
-        }
-    }
-    Err(last_err.unwrap_or_else(|| std::io::Error::other("no resolved addresses to connect")))
-}
-
 /// Establish a plain direct TCP connection, applying nodelay + keepalive.
 ///
-/// When `resolved` holds the router's SSRF-checked IPs, each is tried in order
-/// with its own `connect_timeout` (per-address fallback); otherwise the
-/// target's own address variant is resolved. Owns its timeouts — the caller
-/// must not wrap it in another one, or the per-address budget collapses.
+/// Dials the router's SSRF-checked IPs (`resolved`) when it gave any, so the
+/// name is not resolved twice; else the target's own address: an IP literal
+/// as it is, a name resolved here (every address, through the DNS cache).
+/// The addresses are tried Happy Eyeballs style (see [`crate::dial`]), as
+/// hysteria's `auto` dials: IPv4 first, the families alternating, at most
+/// [`MAX_CONNECT_ATTEMPTS`] of them, the next one [`CONNECT_ATTEMPT_DELAY`]
+/// after the last or at once when one fails; the first to connect wins.
+/// Everything, the lookup included, shares one `connect_timeout` from the
+/// call. Owns that timeout: the caller must not wrap it in another one.
 async fn connect_direct(
     server: &Server,
     target: &Address,
     resolved: Option<&[IpAddr]>,
 ) -> std::io::Result<TcpStream> {
-    let tcp_nodelay = server.conn_config.tcp_nodelay;
-    let connect_timeout = server.conn_config.connect_timeout;
-
-    if let Some(ips) = resolved {
-        if !ips.is_empty() {
-            return connect_ip_list(ips, target.port(), tcp_nodelay, connect_timeout).await;
+    let deadline = deadline_after(server.conn_config.connect_timeout);
+    let port = target.port();
+    let addrs = match (resolved, target) {
+        (Some(ips), _) if !ips.is_empty() => {
+            let found: Vec<SocketAddr> = ips.iter().map(|&ip| SocketAddr::new(ip, port)).collect();
+            dial_order(&found, port, MAX_CONNECT_ATTEMPTS)
         }
-    }
-
-    let remote_addr = crate::core::dns::resolve_socket_addr(&server.dns_cache, target).await?;
-    connect_one(remote_addr, tcp_nodelay, connect_timeout).await
+        (_, Address::IPv4(ip, _)) => vec![SocketAddr::from((*ip, port))],
+        (_, Address::IPv6(ip, _)) => vec![SocketAddr::from((*ip, port))],
+        (_, Address::Domain(host, _)) => {
+            let lookup = server.dns_cache.resolve_with_port_iter(host, port);
+            let found: Vec<SocketAddr> = match tokio::time::timeout_at(deadline, lookup).await {
+                Ok(found) => found.map_err(crate::core::dns::dns_error_to_io)?.collect(),
+                Err(_) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "connect timeout",
+                    ))
+                }
+            };
+            dial_order(&found, port, MAX_CONNECT_ATTEMPTS)
+        }
+    };
+    let (stream, _) = connect_first(&addrs, CONNECT_ATTEMPT_DELAY, deadline, TcpStream::connect)
+        .await
+        .map_err(DialError::into_io_error)?;
+    apply_socket_opts(&stream, server.conn_config.tcp_nodelay);
+    Ok(stream)
 }
 
 /// Handle connection via ACL proxy outbound.
@@ -924,38 +918,121 @@ mod tests {
         assert_eq!(info.ipv6, None);
     }
 
-    /// Multi-address fallback: a dead address must not block a live one. Each
-    /// attempt carries its own timeout, so a preceding refused/black-holed
-    /// address is skipped and a later live address still connects.
-    #[tokio::test]
-    async fn connect_ip_list_falls_back_past_dead_address() {
-        use std::net::{IpAddr, Ipv4Addr};
-        // Live listener on 127.0.0.1; 127.0.0.2 has no listener on that port.
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let dead = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2));
-        let live = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1));
+    /// A server for `connect_direct` tests, resolving names through `dns`.
+    fn direct_test_server(dns: dns_cache_rs::DnsCache, connect: Duration) -> Server {
+        Server::builder()
+            .authenticator(Arc::new(OnlyCredential(TEST_UUID)))
+            .stats(Arc::new(NoopStats))
+            .router(Arc::new(RejectAll))
+            .conn_config(test_conn_config(connect))
+            .dns_cache(dns)
+            .build()
+    }
 
-        let stream = connect_ip_list(&[dead, live], port, true, std::time::Duration::from_secs(2))
+    /// A DNS cache answering from a `MockResolver`.
+    fn mock_dns() -> (dns_cache_rs::DnsCache, Arc<dns_cache_rs::MockResolver>) {
+        let mock = Arc::new(dns_cache_rs::MockResolver::new());
+        let dns = dns_cache_rs::DnsCache::builder()
+            .resolver_arc(mock.clone())
+            .build()
+            .expect("DnsCache build");
+        (dns, mock)
+    }
+
+    /// Multi-address fallback: a dead address must not block a live one.
+    /// 127.0.0.2 has no listener (Linux refuses it, macOS drops the SYN), so
+    /// the live address starts at once after a refusal, or 250 ms after the
+    /// dead one started: well within the one timeout, not after it.
+    #[tokio::test]
+    async fn connect_direct_falls_back_past_dead_address() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let dead: IpAddr = "127.0.0.2".parse().unwrap();
+        let live: IpAddr = "127.0.0.1".parse().unwrap();
+        let server = direct_test_server(dns_cache_rs::DnsCache::new(), Duration::from_secs(2));
+        let target = Address::Domain("unresolved.invalid".into(), port);
+
+        let started = std::time::Instant::now();
+        let stream = connect_direct(&server, &target, Some(&[dead, live]))
             .await
             .expect("must fall back to the live address");
         assert_eq!(stream.peer_addr().unwrap().ip(), live);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            started.elapsed()
+        );
     }
 
-    /// When every address fails, the last error is surfaced rather than a
-    /// generic success.
+    /// When every address fails, an error comes back, within the one connect
+    /// timeout (a refusal, or the timeout where SYNs are dropped), not one
+    /// timeout per address.
     #[tokio::test]
-    async fn connect_ip_list_all_dead_returns_error() {
-        use std::net::{IpAddr, Ipv4Addr};
+    async fn connect_direct_all_dead_returns_error_within_one_timeout() {
         // Bind then drop to obtain a port with no listener, then try two dead IPs.
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         drop(listener);
+        let a: IpAddr = "127.0.0.2".parse().unwrap();
+        let b: IpAddr = "127.0.0.3".parse().unwrap();
+        let server = direct_test_server(dns_cache_rs::DnsCache::new(), Duration::from_secs(1));
+        let target = Address::Domain("unresolved.invalid".into(), port);
 
-        let a = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2));
-        let b = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 3));
-        let result = connect_ip_list(&[a, b], port, true, std::time::Duration::from_secs(1)).await;
+        let started = std::time::Instant::now();
+        let result = connect_direct(&server, &target, Some(&[a, b])).await;
         assert!(result.is_err(), "all-dead list must return an error");
+        assert!(
+            started.elapsed() < Duration::from_millis(1900),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    /// A name the router did not resolve is resolved here, every address of
+    /// it: the first (127.0.0.2: Linux refuses it, macOS drops the SYN) fails,
+    /// and the second, of the same family so still tried after it, connects.
+    #[tokio::test]
+    async fn connect_direct_resolves_every_address_of_an_unresolved_name() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (dns, mock) = mock_dns();
+        mock.set(
+            "two.example",
+            Ok(vec![
+                "127.0.0.2".parse().unwrap(),
+                "127.0.0.1".parse().unwrap(),
+            ]),
+        );
+        let server = direct_test_server(dns, Duration::from_secs(2));
+        let target = Address::Domain("two.example".into(), port);
+
+        let stream = connect_direct(&server, &target, None)
+            .await
+            .expect("must connect to the second address");
+        assert_eq!(
+            stream.peer_addr().unwrap(),
+            SocketAddr::from(([127, 0, 0, 1], port))
+        );
+        assert_eq!(mock.call_count("two.example"), 1);
+    }
+
+    /// The router's resolved IPs are dialled as they are: the name is not
+    /// resolved again, though DNS would answer with another address.
+    #[tokio::test]
+    async fn connect_direct_uses_only_the_resolved_ips() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (dns, mock) = mock_dns();
+        mock.set("checked.example", Ok(vec!["127.0.0.2".parse().unwrap()]));
+        let server = direct_test_server(dns, Duration::from_secs(2));
+        let target = Address::Domain("checked.example".into(), port);
+        let live: IpAddr = "127.0.0.1".parse().unwrap();
+
+        let stream = connect_direct(&server, &target, Some(&[live]))
+            .await
+            .expect("must connect to the resolved address");
+        assert_eq!(stream.peer_addr().unwrap().ip(), live);
+        assert_eq!(mock.total_calls(), 0);
     }
 
     // ── Connection logs ──────────────────────────────────────────────────────
@@ -1185,8 +1262,10 @@ mod tests {
         let target_port = spawn_target().await;
         let proxy_port = spawn_http_proxy(ProxyReply::Established).await;
         let localhost: IpAddr = "127.0.0.1".parse().unwrap();
-        // Only 127.0.0.1 listens on the port, so the first candidate fails.
-        let first_dead: Arc<[IpAddr]> = Arc::from(["::1".parse().unwrap(), localhost]);
+        // Only 127.0.0.1 listens on the port, so the first candidate fails
+        // (127.0.0.2: Linux refuses it, macOS drops the SYN); both are IPv4,
+        // so IPv4-first ordering still dials the dead one first.
+        let first_dead: Arc<[IpAddr]> = Arc::from(["127.0.0.2".parse().unwrap(), localhost]);
         let custom_dial = Arc::new(acl::OutboundHandler::Direct {
             inner: Arc::new(acl::Direct::new()),
             custom_dial: true,

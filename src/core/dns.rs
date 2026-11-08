@@ -7,7 +7,7 @@ use dns_cache_rs::{DnsCache, DnsError};
 
 use super::address::Address;
 
-fn dns_error_to_io(err: DnsError) -> io::Error {
+pub(crate) fn dns_error_to_io(err: DnsError) -> io::Error {
     match err {
         DnsError::NotFound(host) => io::Error::new(
             io::ErrorKind::NotFound,

@@ -13,6 +13,7 @@ mod config;
 mod config_auto;
 mod connection_log;
 mod core;
+mod dial;
 mod error;
 mod handler;
 mod logger;
