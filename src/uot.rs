@@ -234,8 +234,9 @@ struct BoundRoute {
 /// address the route checked: an address the router resolved; else the
 /// target's own IP (an IP target the router checked); else a lookup through
 /// `server.dns_cache`, which only happens when the router left a name
-/// unresolved, i.e. private-IP blocking is off. An IPv4-mapped address is
-/// sent as the IPv4 address it carries.
+/// unresolved, i.e. private-IP blocking is off. Of a name's addresses, the
+/// first IPv4 one, else the first, as hysteria's `auto` does. An
+/// IPv4-mapped address is sent as the IPv4 address it carries.
 ///
 /// A `direct` outbound with UDP options ([`OutboundHandler::udp`]) keeps its
 /// route ([`UdpRoute::Bound`]), with the addresses its mode allows; one with
@@ -253,8 +254,14 @@ async fn route_target(server: &Server, target: &Address) -> Result<UdpRoute, Udp
             dests,
         })));
     }
-    let dest = match resolved.as_deref().and_then(<[_]>::first) {
-        Some(ip) => SocketAddr::new(*ip, target.port()),
+    // IPv4 first, as hysteria's auto sends: the first IPv4 address, else
+    // the first one.
+    let ipv4_first = |ips: &[std::net::IpAddr]| {
+        let v4 = ips.iter().find(|ip| ip.to_canonical().is_ipv4());
+        v4.or_else(|| ips.first()).copied()
+    };
+    let dest = match resolved.as_deref().and_then(ipv4_first) {
+        Some(ip) => SocketAddr::new(ip, target.port()),
         None => match resolve_target(&server.dns_cache, target).await {
             Ok(dest) => dest,
             Err(e) => {
@@ -1637,6 +1644,44 @@ mod tests {
         );
     }
 
+    /// A plain direct sends to the first IPv4 of a name's checked
+    /// addresses, else to the first one, as hysteria's auto does: of the
+    /// router's addresses, and of a lookup's when the router left the name
+    /// unresolved (private-IP blocking off).
+    #[tokio::test]
+    async fn route_target_sends_to_the_first_ipv4() {
+        let v4: std::net::IpAddr = "203.0.113.7".parse().unwrap();
+        let v4b: std::net::IpAddr = "203.0.113.8".parse().unwrap();
+        let v6: std::net::IpAddr = "2001:db8::7".parse().unwrap();
+        let v6b: std::net::IpAddr = "2001:db8::8".parse().unwrap();
+        let name = Address::Domain("dual.test".into(), 53);
+        for (case, resolved, answers, want) in [
+            ("resolved AAAA,A,A", vec![v6, v4, v4b], vec![], v4),
+            ("resolved AAAA,AAAA", vec![v6, v6b], vec![], v6),
+            ("looked up AAAA,A,A", vec![], vec![v6, v4, v4b], v4),
+            ("looked up AAAA,AAAA", vec![], vec![v6, v6b], v6),
+        ] {
+            let resolver = dns_cache_rs::MockResolver::new();
+            if !answers.is_empty() {
+                resolver.set("dual.test", Ok(answers));
+            }
+            let dns = DnsCache::builder()
+                .resolver_arc(Arc::new(resolver))
+                .build()
+                .expect("DnsCache build");
+            let router = Arc::new(FixedRouter(OutboundType::Direct {
+                resolved: (!resolved.is_empty()).then(|| Arc::from(resolved)),
+                dialer: None,
+            }));
+            let server = test_server(router, dns, Arc::default());
+            assert_eq!(
+                route_target(&server, &name).await,
+                Ok(UdpRoute::Plain(SocketAddr::new(want, 53))),
+                "{case}"
+            );
+        }
+    }
+
     /// Repeated targets are routed once per TTL, drops included, and a full
     /// cache evicts its oldest entry.
     #[tokio::test(start_paused = true)]
@@ -2948,6 +2993,64 @@ mod tests {
                     family.into_iter().collect::<Vec<_>>(),
                     "{what}: wrong family"
                 );
+            }
+        }
+    }
+
+    /// A plain direct sends a name's datagrams to its first IPv4 address
+    /// when it has one, whatever the order, else to its first address, as
+    /// hysteria's auto does: the router's addresses, or a lookup's (the
+    /// router left the name unresolved), in connect mode and per packet.
+    #[tokio::test]
+    async fn uot_plain_direct_sends_to_ipv4_first() {
+        let seen = Seen::default();
+        let Some(port) = dual_echo(&seen).await else {
+            println!("skipped: no IPv6 loopback on this host");
+            return;
+        };
+        let (v4, v6): (IpAddr, IpAddr) = (V4::LOCALHOST.into(), V6::LOCALHOST.into());
+        let cases: &[(&str, &[IpAddr], &[IpAddr], IpAddr)] = &[
+            ("resolved AAAA,A", &[v6, v4], &[], v4),
+            ("resolved AAAA", &[v6], &[], v6),
+            ("looked up AAAA,A", &[], &[v6, v4], v4),
+            ("looked up AAAA", &[], &[v6], v6),
+        ];
+        let name = Address::Domain("dual.test".into(), port);
+        for &(case, resolved, answers, reached) in cases {
+            for way in WAYS {
+                let what = format!("{case} {way:?}");
+                seen.lock().unwrap().clear();
+                let resolver = dns_cache_rs::MockResolver::new();
+                if !answers.is_empty() {
+                    resolver.set("dual.test", Ok(answers.to_vec()));
+                }
+                let dns = DnsCache::builder()
+                    .resolver_arc(Arc::new(resolver))
+                    .build()
+                    .unwrap();
+                let router = Arc::new(FixedRouter(OutboundType::Direct {
+                    resolved: (!resolved.is_empty()).then(|| Arc::from(resolved)),
+                    dialer: None,
+                }));
+                let server = test_server(router, dns, Arc::default());
+                let (client, stream) = tokio::io::duplex(64 * 1024);
+                let frames = way.frames(&name, &[b"ping"]);
+                let (result, replies) = run_uot_version(
+                    way.version(),
+                    &server,
+                    way_client(client, frames, 1, way.is_connect()),
+                    stream,
+                )
+                .await;
+                result.unwrap_or_else(|e| panic!("{what}: {e}"));
+                assert_eq!(replies[0].1, b"ping", "{what}");
+                let got: Vec<IpAddr> = seen
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|(at, ..)| at.ip())
+                    .collect();
+                assert_eq!(got, [reached], "{what}: wrong family");
             }
         }
     }

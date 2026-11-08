@@ -24,6 +24,8 @@ pub(crate) fn dns_error_to_io(err: DnsError) -> io::Error {
     }
 }
 
+/// `addr` as one socket address: an IP as it is; for a name, of its
+/// addresses the first IPv4 one, else the first, as hysteria's `auto` does.
 pub async fn resolve_socket_addr(cache: &DnsCache, addr: &Address) -> io::Result<SocketAddr> {
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
     match addr {
@@ -34,7 +36,8 @@ pub async fn resolve_socket_addr(cache: &DnsCache, addr: &Address) -> io::Result
                 .resolve_with_port_iter(host, *port)
                 .await
                 .map_err(dns_error_to_io)?;
-            it.next().ok_or_else(|| {
+            let v4 = it.clone().find(|a| a.ip().to_canonical().is_ipv4());
+            v4.or_else(|| it.next()).ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::NotFound,
                     format!("no addresses found for {host}"),
@@ -118,16 +121,28 @@ mod tests {
         assert_eq!(mock.total_calls(), 0);
     }
 
+    /// A name goes to its first IPv4 address, whatever comes before it;
+    /// with no IPv4 address, to its first one.
     #[tokio::test]
-    async fn resolve_domain_returns_first_address() {
+    async fn resolve_domain_returns_the_first_ipv4_else_the_first_address() {
         let (cache, mock) = mock_cache();
+        let v6: IpAddr = "2001:db8::1".parse().unwrap();
+        let v6b: IpAddr = "2001:db8::2".parse().unwrap();
         mock.set(
             "example.com",
-            Ok(vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))]),
+            Ok(vec![
+                v6,
+                IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)),
+                IpAddr::V4(Ipv4Addr::new(93, 184, 216, 35)),
+            ]),
         );
+        mock.set("v6.example.com", Ok(vec![v6, v6b]));
         let addr = Address::Domain("example.com".into(), 8080);
         let got = resolve_socket_addr(&cache, &addr).await.unwrap();
         assert_eq!(got, "93.184.216.34:8080".parse::<SocketAddr>().unwrap());
+        let addr = Address::Domain("v6.example.com".into(), 8080);
+        let got = resolve_socket_addr(&cache, &addr).await.unwrap();
+        assert_eq!(got, "[2001:db8::1]:8080".parse::<SocketAddr>().unwrap());
     }
 
     #[tokio::test]
