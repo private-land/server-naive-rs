@@ -4,8 +4,8 @@ version = 4
 
 [[package]]
 name = "acl-engine-rs"
-version = "0.4.8"
-source = "git+https://github.com/v2-open/acl-engine-rs.git?tag=v0.4.8#0db862b6a46d4261b425bfbab06a9d310878e275"
+version = "0.4.9"
+source = "git+https://github.com/v2-open/acl-engine-rs.git?tag=v0.4.9#fa256c59a6409fb4ae254c061c02122a02d50564"
 dependencies = [
  "async-trait",
  "base64",
