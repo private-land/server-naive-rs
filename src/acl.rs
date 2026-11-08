@@ -849,6 +849,53 @@ acl:
         );
     }
 
+    /// `mode: 64` and `mode: 46` unquoted, as deployed for WARP: both
+    /// outbounds read the mode as the string `64` / `46` and `warp` keeps
+    /// its device; `from_entry` maps the mode of `direct` to Prefer64 /
+    /// Prefer46, a custom dialer whose UDP options carry it. `warp` is only
+    /// parsed: `bindDevice` builds on Linux alone.
+    #[test]
+    fn unquoted_modes_64_and_46_map_through_from_entry() {
+        for (mode, expected_mode) in [("64", DirectMode::Prefer64), ("46", DirectMode::Prefer46)] {
+            let yaml = format!(
+                r#"
+outbounds:
+  - name: direct
+    type: direct
+    direct:
+      mode: {mode}
+  - name: warp
+    type: direct
+    direct:
+      mode: {mode}
+      bindDevice: warpm
+"#
+            );
+            let config: AclConfig = serde_yaml::from_str(&yaml).unwrap();
+            let [direct, warp] = &config.outbounds[..] else {
+                panic!("mode {mode}: {:?}", config.outbounds);
+            };
+            assert_eq!((&*direct.name, &*warp.name), ("direct", "warp"));
+            assert_eq!(direct.direct.as_ref().unwrap().mode, mode);
+            let warp = warp.direct.as_ref().unwrap();
+            assert_eq!(warp.mode, mode);
+            assert_eq!(warp.bind_device.as_deref(), Some("warpm"));
+
+            let handler = OutboundHandler::from_entry(direct).unwrap();
+            assert!(
+                matches!(
+                    handler,
+                    OutboundHandler::Direct {
+                        custom_dial: true,
+                        ..
+                    }
+                ),
+                "mode {mode}"
+            );
+            assert_eq!(handler.udp().unwrap().mode, expected_mode, "mode {mode}");
+        }
+    }
+
     /// Only bind addresses, a device and an IP mode other than `auto` are
     /// UDP options: a direct outbound with TCP options alone is a custom
     /// dialer for TCP and plain for UDP.
