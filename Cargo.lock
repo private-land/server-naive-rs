@@ -4,11 +4,12 @@ version = 4
 
 [[package]]
 name = "acl-engine-rs"
-version = "0.4.9"
-source = "git+https://github.com/v2-open/acl-engine-rs.git?tag=v0.4.9#fa256c59a6409fb4ae254c061c02122a02d50564"
+version = "0.4.10"
+source = "git+https://github.com/v2-open/acl-engine-rs.git?tag=v0.4.10#c835b7b16a6d7c4929f575a6a679b04738e2ee9f"
 dependencies = [
  "async-trait",
  "base64",
+ "foldhash 0.2.0",
  "ipnet",
  "libc",
  "log",
