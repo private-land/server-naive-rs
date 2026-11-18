@@ -668,12 +668,16 @@ impl AclEngine {
         })
     }
 
+    /// The handler is lent, as the engine holds it: every tunnel and UDP
+    /// target is matched on whichever thread carries it, and a clone for each
+    /// would have those threads pass the handler's reference count between
+    /// them (acl-engine's `match_host_ref`). Whoever keeps it clones it.
     pub fn match_host(
         &self,
         host: &str,
         port: u16,
         protocol: Protocol,
-    ) -> Option<Arc<OutboundHandler>> {
+    ) -> Option<&Arc<OutboundHandler>> {
         // An IPv4-mapped IPv6 address reaches the IPv4 address it carries,
         // so IPv4 rules judge it.
         let host_info = if let Ok(ip) = host.parse::<std::net::IpAddr>() {
@@ -682,9 +686,9 @@ impl AclEngine {
             HostInfo::from_name(host)
         };
 
-        match self.compiled.match_host(&host_info, protocol, port) {
-            Some(result) => Some(result.outbound.clone()),
-            None => self.outbounds.get("direct").cloned(),
+        match self.compiled.match_host_ref(&host_info, protocol, port) {
+            Some(result) => Some(result.outbound),
+            None => self.outbounds.get("direct"),
         }
     }
 
@@ -766,7 +770,7 @@ impl AclRouter {
         let host = addr.host();
         let port = addr.port();
         match self.engine.match_host(&host, port, protocol) {
-            Some(handler) => match &*handler {
+            Some(handler) => match &**handler {
                 // A `direct` handler with custom dialing options is dialed
                 // through the handler so its bind/mode/TCP options apply; a plain
                 // direct handler keeps the bare connect path (`dialer: None`).
@@ -775,7 +779,7 @@ impl AclRouter {
                     self.direct_decision(addr, resolved, handler.custom_dialer())
                 }
                 OutboundHandler::Socks5 { .. } | OutboundHandler::Http(_) => {
-                    crate::core::hooks::OutboundType::Proxy(handler)
+                    crate::core::hooks::OutboundType::Proxy(handler.clone())
                 }
                 OutboundHandler::Reject(_) => crate::core::hooks::OutboundType::Reject,
             },
@@ -1058,6 +1062,25 @@ acl:
         };
         let handler = OutboundHandler::from_entry(&entry).unwrap();
         assert!(handler.is_reject());
+    }
+
+    /// `match_host` lends the handler the engine holds: taken twice and both
+    /// kept, it is the same handler and nobody else holds it for that, where
+    /// a clone for each match had the threads that match at once pass its
+    /// reference count between them.
+    #[test]
+    fn match_host_lends_the_handler_the_engine_holds() {
+        let engine = AclEngine::new_default().unwrap();
+        let first = engine
+            .match_host("example.com", 443, Protocol::TCP)
+            .unwrap();
+        let held = Arc::strong_count(first);
+        let second = engine
+            .match_host("example.com", 443, Protocol::TCP)
+            .unwrap();
+        let other = engine.match_host("192.0.2.1", 53, Protocol::UDP).unwrap();
+        assert!(Arc::ptr_eq(first, second) && Arc::ptr_eq(first, other));
+        assert_eq!(Arc::strong_count(first), held);
     }
 
     #[tokio::test]
